@@ -222,19 +222,36 @@ def git(ws: Ws, *args: str, check: bool = True):
     return r
 
 
-def git_commit(ws: Ws, msg: str, push_after: bool = True) -> bool:
+def wiki_pending(ws: Ws) -> list[str]:
+    """wiki/ 里还没提交（等人审）的改动。"""
+    r = run(["git", "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all", "--", "wiki"], cwd=ws.root)
+    return [x[3:].strip().strip('"') for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
+
+
+def git_commit(ws: Ws, msg: str, push_after: bool = True, wiki: bool = False) -> bool:
     """只提交工作区这个文件夹里的改动（工作区放在别的仓库里时也不会带上外面的改动）；开了自动推送就顺手推到项目仓库。
-    几个命令同时跑时排队提交（git 同一时间只能有一个在改暂存区）。"""
+    几个命令同时跑时排队提交（git 同一时间只能有一个在改暂存区）。
+    wiki=False（除了 wiki commit、建工作区以外都是）：不带 wiki/。知识库改动要人审过才由 wiki commit 提交，
+    以前定稿、跑用例时 git add -A 把没审的知识页一起提交了，页面上就看不到要审的改动。"""
     gi = ws.root / ".gitignore"
     text = read(gi) if gi.exists() else ""
     if ".qa/*.lock" not in text:  # 排队用的锁文件不进 git（以前 git add -A 把正拿着的锁文件也提交了）
         write(gi, (text.rstrip("\n") + "\n" if text else "") + ".qa/*.lock\n")
         git(ws, "rm", "-q", "--cached", "--ignore-unmatch", ".qa/git.lock", ".qa/state.lock", ".qa/calls.lock", check=False)
+    spec = ["--", "."] if wiki else ["--", ".", ":(exclude)wiki"]
     with file_lock(ws.root / ".qa" / "git.lock"):
-        git(ws, "add", "-A", "--", ".")
-        if not git(ws, "diff", "--cached", "--name-only", "--", ".").stdout.strip():
-            return False
-        git(ws, "commit", "-q", "-m", msg, "--", ".")
+        git(ws, "add", "-A", *spec)
+        if not git(ws, "diff", "--cached", "--name-only", *spec).stdout.strip():
+            committed = False
+        else:
+            # commit 带路径时只提交这些路径（工作区里的内容），暂存区里别的路径（比如人自己 git add 的 wiki/）不会被带上
+            git(ws, "commit", "-q", "-m", msg, *spec)
+            committed = True
+    left = [] if wiki else wiki_pending(ws)
+    if left:
+        out(f"（知识库 wiki/ 有 {len(left)} 个没审的改动，这次没一起提交：人审后 {qa_cmd()} wiki commit -m \"…\"）")
+    if not committed:
+        return False
     if push_after and ws.cfg.get("auto_push") and own_repo(ws) and remote_url(ws):
         ok, why = push(ws, interactive=False)
         out("（已自动推送到项目仓库）" if ok else f"（自动推送没成功：{why}。在你自己的终端里运行 {qa_cmd()} sync，第一次会弹出登录）")

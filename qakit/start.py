@@ -115,7 +115,7 @@ def cmd_init(args) -> int:
         ingest_paths(ws, [EXAMPLE / "api.md"], into="api", quiet=True)
         new_req(ws, "广告宝箱", EXAMPLE / "需求-广告宝箱.md", ["广告领奖"], quiet=True)
         ws.save()
-    git_commit(ws, f"建立工作区：{name}")
+    git_commit(ws, f"建立工作区：{name}", wiki=True)
     if not args.no_register:
         local = load_local()
         local["current"] = str(root)

@@ -6,8 +6,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .common import KIT, out, qa_cmd, read, render, safe_name
-from .workspace import Ws, find_ws
+from .common import KIT, out, qa_cmd, read, render, run, safe_name
+from .workspace import Ws, find_ws, wiki_pending
 from .ingest import raw_changes
 from .corpus import corpus_changes, index_pending
 from .wiki import CATALOG, coupling_gaps, module_catalog, normalize_modules, unmerged_reqs, wiki_check
@@ -111,7 +111,16 @@ def daily(ws: Ws) -> list[str]:
             if bad:
                 todo.append(f"需求 {rid} 标的模块“{'、'.join(bad)}”不在模块清单里 → 补进 wiki/{CATALOG} 的别名，"
                             f"或改成清单里的名字：{qa_cmd()} req modules {rid} --set …")
+    pend = wiki_pending(ws)
     um = unmerged_reqs(ws)
+    if pend:
+        # AI 改完的知识页等人审：变更记录里写着是哪个需求的并入，提交时一起标记，免得再跑一遍并入白花钱
+        log = run(["git", "-c", "core.quotepath=false", "diff", "--", "wiki/log.md"], cwd=ws.root).stdout
+        merging = [r for r in dict.fromkeys(re.findall(r"^\+.*并进知识库（需求 (R\d+)）", log, re.M)) if r in um]
+        um = [r for r in um if r not in merging]
+        todo.append(f"知识库 wiki/ 有 {len(pend)} 个没提交的改动等人审（{'、'.join(p.replace('wiki/', '') for p in pend[:4])}{'…' if len(pend) > 4 else ''}）"
+                    f" → git diff -- wiki 看，审过后 {qa_cmd()} wiki commit -m \"…\"" + (f" --merged {','.join(merging)}" if merging else "") +
+                    "（不要的：git checkout -- wiki，新加的页直接删）")
     if um:
         todo.append(f"已定稿的需求 {', '.join(um)} 定下的新规则还没并进知识库 → {qa_cmd()} prompt wiki-merge {um[0]}"
                     f"（没有新规则就 {qa_cmd()} req merged {um[0]}）")

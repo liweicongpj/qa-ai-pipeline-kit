@@ -602,7 +602,7 @@ def cmd_wiki(args) -> int:
         entry["corpus"] = corpus_doc_sigs(ws)  # 登记的资料文件夹也记一份，之后文档有变化就提醒更新知识库
     ws.state["wiki"]["commits"].append(entry)
     ws.save()
-    committed = git_commit(ws, f"知识库：{args.message}")
+    committed = git_commit(ws, f"知识库：{args.message}", wiki=True)
     out(f"已提交知识库（{stats['pages']} 页，基于 {len(snapshot)} 份资料" + (f"、资料文件夹里 {len(entry['corpus'])} 份文档" if "corpus" in entry else "") + "）"
         + ("" if committed else "，没有文件改动，只记录了资料快照") +
         (f"；标记为已回流：{', '.join(marked)}" if marked else "") + (f"；标记为新规则已并入知识库：{', '.join(merged)}" if merged else "") + "。")

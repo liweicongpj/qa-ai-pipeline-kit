@@ -25,7 +25,7 @@ from pathlib import Path
 
 import qa_models
 
-from .common import PART, QaError, bigrams, fit_parts, now_iso, out, qa_cmd, read, render, run, stamp, strip_fence, sub_env, today, write
+from .common import PART, QaError, bigrams, fit_parts, md_cells, md_sep, now_iso, out, qa_cmd, read, render, run, stamp, strip_fence, sub_env, today, write
 from .workspace import Ws, run_hook, ws_from_args
 from .corpus import LINK_PAGE, all_links, in_req_dir, index_path, link_page_rows, open_index, retrieved_context
 from .wiki import coupling_gaps, coupling_text, module_catalog, wiki_check
@@ -104,6 +104,10 @@ CODE_SKIP = {".git", ".svn", "node_modules", "__pycache__", ".qa", "dist", "buil
 SECRET_NAME = re.compile(r"(^|[._-])(secrets?|credentials?|passwords?|passwd|private[_-]?key|tokens?)([._-]|$)"
                          r"|\.(pem|key|p12|pfx|keystore|jks)$|^id_rsa", re.I)
 BLOCK_RE = re.compile(r"^=====\s*文件[：:]\s*(.+?)\s*=====[ \t]*\n(.*?)\n=====\s*文件结束\s*=====[ \t]*$", re.M | re.S)
+# 改表块：共用表只输出要加、要改的行（不用整份重写，表大了模型容易丢行、输出也贵）。结尾写“改表结束”或“文件结束”都认
+ROWS_RE = re.compile(r"^=====\s*改表[：:]\s*(.+?)\s*=====[ \t]*\n(.*?)\n=====\s*(?:改表结束|文件结束)\s*=====[ \t]*$", re.M | re.S)
+# 能用改表块的共用表，以及按前几格认“同一行”：键一样就替换那一行，键没有就加到表尾
+SHARED_TABLES = {"wiki/模块清单.md": 1, "wiki/耦合关系.md": 1, "wiki/过时资料.md": 3, "wiki/配置关联.md": 3}
 
 
 def gen_cfg(ws: Ws) -> dict:
@@ -238,9 +242,15 @@ def source_read(roots: list[Path], path: str, start: int = 1, lines: int = 200) 
     return head + "\n" + "\n".join(f"{start + i:>5}  {x}" for i, x in enumerate(part))
 
 
-def tool_runner(ws: Ws, limit: int, hide: str | None = None):
+PAGE_CHARS = 100000  # read_file 读知识页（wiki/）最多给多少字：一般的页都整页给（以前和别的工具一样截到 1.2 万字，耦合关系表读不全）
+PROMPT_DUP_MIN = 2000  # 这么长以上的文件，全文已经原样在提示词里时不再重复给
+
+
+def tool_runner(ws: Ws, limit: int, hide: str | None = None, page_limit: int = PAGE_CHARS, prompt: str = ""):
     """工具都是只读的：直接复用 search / cfg / history / index show 命令，输出给模型看。
-    hide：出测试点时这个需求自己的文件夹名。它以前的测试点、定稿和审核表不给模型看，免得照抄旧答案（重新生成、bench 对比时尤其要紧）。"""
+    hide：出测试点时这个需求自己的文件夹名。它以前的测试点、定稿和审核表不给模型看，免得照抄旧答案（重新生成、bench 对比时尤其要紧）。
+    page_limit：read_file 读 wiki/ 下的知识页最多给多少字（本地小模型按它的 tool_chars，别的不截）。
+    prompt：这次的提示词。要读的文件全文已经原样在提示词里时，告诉模型去用那份，不再重复给（以前模型去读整份耦合关系表，被截断后不敢写）。"""
     from .cli import main  # noqa: E402  上层模块，在函数里导入免得循环
 
     roots = source_roots(ws)
@@ -302,6 +312,11 @@ def tool_runner(ws: Ws, limit: int, hide: str | None = None):
             if p.is_dir():
                 return "这是文件夹，里面有：" + "、".join(sorted(x.name for x in p.iterdir())[:100])
             text = read(p)
+            if prompt and len(text.strip()) >= PROMPT_DUP_MIN and text.strip() in prompt:
+                return (f"{rel} 现在的全文已经原样放在提示词里了（找“{rel}”那一段，一字不差），不再重复给，直接用那份。" +
+                        ("要加行、改行用“改表”块，只输出要加和要改的行，不用整份重写。" if rel in SHARED_TABLES else ""))
+            if rel.startswith("wiki/"):
+                return clip(text or "（空文件）", max(limit, page_limit))
         else:
             return f"没有这个工具：{name}"
         return clip(text or "（没有结果）", limit)
@@ -625,25 +640,106 @@ def allowed(ws: Ws, spec: dict, v: dict) -> tuple[list[str], list[str]]:
     return (a(v) if callable(a) else list(a)), list(spec.get("deny") or [])
 
 
+def block_path(ws: Ws, raw: str, allow: list[str], deny: list[str]) -> tuple[str, str]:
+    """文件块里写的路径 → (相对工作区的路径, 问题)。问题为空才能写。"""
+    rel = raw.strip().strip("`").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.lstrip("/")
+    root = ws.root.resolve()
+    p = (root / rel).resolve()
+    if ".." in Path(rel).parts or not (root in p.parents):
+        return rel, f"不能写工作区以外的文件：{rel}"
+    if any(fnmatch.fnmatch(rel, d) for d in deny) or not any(fnmatch.fnmatch(rel, a) for a in allow):
+        return rel, f"这一步不能写 {rel}（只能写：{'、'.join(allow)}" + (f"；不能写：{'、'.join(deny)}" if deny else "") + "）"
+    return rel, ""
+
+
+def _row_key(cells: list[str], n: int) -> tuple[str, ...]:
+    return tuple(re.sub(r"\s+", " ", c.replace("**", "")).strip() for c in (cells + [""] * n)[:n])
+
+
+def merge_rows(base: str, body: str, key_n: int, rel: str) -> tuple[str, list[str], list[str], list[str]]:
+    """改表块并进共用表：前 key_n 格一样的行替换掉，没有的加到表尾；别的行、表格外的文字原样不动。
+    返回 (新的全文, 加了哪些行, 改了哪些行, 问题)。"""
+    lines = base.splitlines()
+    start = next((i for i, x in enumerate(lines) if md_cells(x)), None)
+    if start is None:
+        return base, [], [], [f"{rel} 里没有表格：第一次要用“===== 文件：{rel} =====”写完整内容"]
+    end = start
+    while end + 1 < len(lines) and md_cells(lines[end + 1]):
+        end += 1
+    head = md_cells(lines[start])
+    have: dict[tuple[str, ...], int] = {}
+    for i in range(start + 1, end + 1):
+        c = md_cells(lines[i])
+        if not md_sep(c):
+            have.setdefault(_row_key(c, key_n), i)
+    added, changed, probs, new_rows = [], [], [], []
+    rows = [(x, md_cells(x)) for x in body.splitlines() if md_cells(x)]
+    if not rows:
+        return base, [], [], [f"改表：{rel} 的块里没有表格行（每行用 | 开头，格数和表头一样）"]
+    for line, c in rows:
+        if md_sep(c) or _row_key(c, len(head)) == _row_key(head, len(head)):
+            continue  # 模型照抄了表头、分隔行
+        key = _row_key(c, key_n)
+        name = " / ".join(k for k in key if k)[:40]
+        if len(c) != len(head):
+            probs.append(f"改表：{rel} 的“{name}”这行有 {len(c)} 格，表头有 {len(head)} 格（{' | '.join(head)}）")
+            continue
+        if not any(key):
+            probs.append(f"改表：{rel} 有一行前 {key_n} 格是空的，框架认不出是哪一行")
+            continue
+        line = line.strip()
+        if key in have:
+            i = have[key]
+            if _row_key(md_cells(lines[i]), len(head)) != _row_key(c, len(head)):
+                lines[i] = line
+                changed.append(name)
+        elif key in {k for k, _ in new_rows}:
+            new_rows = [(k, x) if k != key else (k, line) for k, x in new_rows]  # 同一个块里写了两遍：用后面那遍
+        else:
+            new_rows.append((key, line))
+            added.append(name)
+    lines[end + 1:end + 1] = [x for _, x in new_rows]
+    return "\n".join(lines).rstrip() + "\n", added, changed, probs
+
+
 def parse_blocks(ws: Ws, text: str, allow: list[str], deny: list[str]) -> tuple[list[tuple[str, str]], list[str], str]:
-    """从模型输出里拆出文件块。返回 (要写的文件, 问题, 文件块之外的说明)。"""
+    """从模型输出里拆出文件块和改表块。返回 (要写的文件, 问题, 文件块之外的说明)。
+    改表块（共用表只写要加、要改的行）在这里就和现有内容合成整份，后面照文件块写、照样检查。"""
     blocks, problems = [], []
-    for m in BLOCK_RE.finditer(text):
-        rel = m.group(1).strip().strip("`").replace("\\", "/")
-        while rel.startswith("./"):
-            rel = rel[2:]
-        rel = rel.lstrip("/")
-        root = ws.root.resolve()
-        p = (root / rel).resolve()
-        if ".." in Path(rel).parts or not (root in p.parents):
-            problems.append(f"不能写工作区以外的文件：{rel}")
-        elif any(fnmatch.fnmatch(rel, d) for d in deny) or not any(fnmatch.fnmatch(rel, a) for a in allow):
-            problems.append(f"这一步不能写 {rel}（只能写：{'、'.join(allow)}" + (f"；不能写：{'、'.join(deny)}" if deny else "") + "）")
+    rest = ROWS_RE.sub("", text)
+    for m in BLOCK_RE.finditer(rest):
+        rel, prob = block_path(ws, m.group(1), allow, deny)
+        if prob:
+            problems.append(prob)
         else:
             blocks.append((rel, m.group(2).rstrip() + "\n"))
-    if not blocks and not problems:
+    row_blocks = list(ROWS_RE.finditer(text))
+    for m in row_blocks:
+        rel, prob = block_path(ws, m.group(1), allow, deny)
+        if not prob and rel not in SHARED_TABLES:
+            prob = f"改表块只能用在这几张共用表：{'、'.join(SHARED_TABLES)}；{rel} 要用“===== 文件：{rel} =====”写完整内容"
+        old = next((b for r, b in reversed(blocks) if r == rel), None)  # 同一次输出里先整份写了这张表：在那份上改
+        if not prob and old is None:
+            p = ws.root / rel
+            if not p.exists():
+                prob = f"还没有 {rel}：第一次要用“===== 文件：{rel} =====”写完整内容"
+            else:
+                old = read(p)
+        if prob:
+            problems.append(prob)
+            continue
+        new, added, changed, probs = merge_rows(old, m.group(2), SHARED_TABLES[rel], rel)
+        problems += probs
+        if added or changed:
+            blocks = [(r, b) for r, b in blocks if r != rel] + [(rel, new)]
+            out(f"  改表 {rel}：" + "；".join(x for x in (f"加了 {len(added)} 行（{'、'.join(added[:5])}{'…' if len(added) > 5 else ''}）" if added else "",
+                                                       f"改了 {len(changed)} 行（{'、'.join(changed[:5])}{'…' if len(changed) > 5 else ''}）" if changed else "") if x))
+    if not blocks and not problems and not row_blocks:
         problems.append("没找到文件块：每个文件要用“===== 文件：路径 =====”开头、“===== 文件结束 =====”结尾，中间写完整内容")
-    note = re.sub(r"^#+\s*给人看的说明\s*\n?", "", BLOCK_RE.sub("", text).strip()).strip()
+    note = re.sub(r"^#+\s*给人看的说明\s*\n?", "", BLOCK_RE.sub("", rest).strip()).strip()
     return blocks, problems, note
 
 
@@ -664,7 +760,7 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
             gone = [k for k in old if k not in shared_rows(ws).get(rel, set())]
             if len(gone) >= 3:
                 probs.append(f"wiki/{rel} 比原来少了 {len(gone)} 行（例如：{'、'.join(gone[:3])}）。这张表是各批共用的：只能追加、修改，"
-                             "不要删别的模块写的行；确实要删（重复、过时）的在“给人看的说明”里写清为什么，并把其余的行原样保留")
+                             "不要删别的模块写的行（用“改表”块只写要加、要改的行，就不会丢行）；确实要删（重复、过时）的在“给人看的说明”里写清为什么，并把其余的行原样保留")
         for r in link_page_rows(ws):  # 关联的结论只有人能下：AI 新写或改动的行只能是“待确认”
             k = (r["from"], r["col"], r["to"])
             if r["verdict"] in ("确认", "否决") and old.get(k) != r["verdict"]:
@@ -732,9 +828,15 @@ def shared_rows(ws: Ws) -> dict[str, set[str]]:
 
 
 def output_rules(allow: list[str], deny: list[str]) -> str:
+    shared = [t for t in SHARED_TABLES if any(fnmatch.fnmatch(t, a) for a in allow) and not any(fnmatch.fnmatch(t, d) for d in deny)]
+    rows = ("\n\n共用表（" + "、".join(shared) + "）要加行、改行时**不用整份重写**，用“改表”块只写要加和要改的行（表头不用写）：\n\n"
+            "===== 改表：wiki/耦合关系.md =====\n| 新的共用数值 | …（每行格数和表头一样） |\n| 原来就有的那行（第一格照原样抄） | …改过以后的整行 |\n===== 改表结束 =====\n\n"
+            "框架按第一格认行（过时资料.md、配置关联.md 按前三格）：和现有的哪一行一字不差就替换那一行，没有的加到表尾；"
+            "所以改已有的行时，这几格要照原样抄。只有要删行时才用“===== 文件：…”整份输出这张表，并在说明里讲清删了哪几行、为什么。"
+            if shared else "")
     return ("## 输出格式（框架按这个格式写文件，必须照做）\n\n"
             "要新建或修改的每个文件写一段，写**完整的文件内容**（不是只写改动的地方），没改的文件不要输出：\n\n"
-            "===== 文件：wiki/modules/示例.md =====\n（这个文件的完整内容）\n===== 文件结束 =====\n\n"
+            "===== 文件：wiki/modules/示例.md =====\n（这个文件的完整内容）\n===== 文件结束 =====" + rows + "\n\n"
             f"只能写这些文件：{'、'.join(allow)}" + (f"；不能写：{'、'.join(deny)}（框架自己记）" if deny else "") + "。\n"
             "全部文件写完后，可以再写一节“## 给人看的说明”：这次改了什么、拿不准的地方、需要人确认的问题。")
 
@@ -782,7 +884,9 @@ def call_models(ws: Ws, step: str, models: list[tuple[str, dict]], system: str, 
                 hide: str | None = None, deadline: float | None = None, log: list | None = None) -> tuple[str, qa_models.Result]:
     g = {**gen_cfg(ws), **{k: v for k, v in model_limits(models, gen_cfg(ws)).items() if k != "max_input_chars"}}
     tools = tool_list(ws)
-    base = tool_runner(ws, int(g["tool_chars"]), hide)
+    # 知识页整页给；模型清单里给某个模型单独配了 tool_chars / max_input_chars 的（本地小模型，上下文短）还按 tool_chars 截
+    small = any(m.get("tool_chars") or m.get("max_input_chars") for _, m in models)
+    base = tool_runner(ws, int(g["tool_chars"]), hide, page_limit=int(g["tool_chars"]) if small else PAGE_CHARS, prompt=system + "\n" + user)
 
     def runner(name: str, a: dict) -> str:  # 每次查了什么、查到没有都记下来：经常查空说明缺资料或缺工具
         res = base(name, a)

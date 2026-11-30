@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .common import CONFIG, EXAMPLE, KIT, LEAK_PATTERNS, MAX_FILE, TEXT_EXT, out, read, read_table, run, set_field, today, write
-from .workspace import Ws, cmd_remote, find_ws, git_commit
+from .workspace import Ws, cmd_remote, find_ws, git_commit, wiki_pending
 from .ingest import cmd_ingest
 from .corpus import cmd_corpus, cmd_embed, cmd_index, corpus_changes, index_path, index_pending, open_index, retrieved_context
 from .wiki import CATALOG, COUPLING, OBSOLETE, annotate_obsolete, cmd_combos, cmd_coupling, cmd_wiki, coupling_gaps, normalize_modules, obsolete_problems, pairwise, suggest_modules, todo_items, unmerged_reqs, wiki_check
@@ -228,10 +228,22 @@ def cmd_selftest(args) -> int:
         assert cmd_prompt(ns(name="wiki-merge", req="R002", force=False, target=None)) == 1  # 没定稿的不能并
         mod = root / "wiki" / "modules" / "渔具店.md"
         write(mod, read(mod) + "- 购买第 2 档起要口碑达标（需求 R001）\n")
+        # 别的步骤（定稿、跑用例……）提交时不带没审的知识页：以前 git add -A 一起提交了，页面上就看不到要审的改动
+        git_commit(w, "别的步骤的提交")
+        assert "wiki/modules/渔具店.md" in wiki_pending(w) and any("没提交的改动等人审" in x for x in daily(w))
         assert cmd_wiki(ns(action="commit", message="并入需求 R001", feedback=None, merged="R001", force=False)) == 0
+        assert not wiki_pending(w)
         assert cmd_req(ns(action="merged", title="R003", src=None, module=None)) == 0  # 没有新规则的直接标记
+        # 重新定稿：测试点没变还算并过；变了（审核时多补一条）要重新并
+        rv = Ws(root).req_dir("R001") / "审核.md"
+        assert cmd_accept(ns(req="R001")) == 0 and "R001" not in unmerged_reqs(Ws(root))
+        txt = read(rv)
+        write(rv, txt.replace("## 审核时补充的测试点\n", "## 审核时补充的测试点\n- 跨天领奖次数清零\n", 1))
+        assert cmd_accept(ns(req="R001")) == 0 and "R001" in unmerged_reqs(Ws(root))
+        write(rv, txt)
+        assert cmd_accept(ns(req="R001")) == 0 and cmd_req(ns(action="merged", title="R001", src=None, module=None)) == 0
         return not unmerged_reqs(Ws(root)) and not any("还没并进知识库" in x for x in daily(Ws(root)))
-    step("需求定稿后：提醒把新规则并进知识库 → 任务说明带上被否决的错误理解 → 提交后不再提醒", merge_flow)
+    step("需求定稿后：提醒把新规则并进知识库 → 任务说明带上被否决的错误理解 → 提交后不再提醒；重新定稿测试点变了再提醒", merge_flow)
 
     def req_from_file():
         f = tmp / "禅道需求单.html"

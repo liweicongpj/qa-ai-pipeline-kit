@@ -37,6 +37,89 @@ def test_parse_blocks_reports_missing_format(tmp_path):
     assert not blocks and probs and "没找到文件块" in probs[0]
 
 
+# ── 改表块：共用表只写要加、要改的行 ──
+
+COUPLING_PAGE = ("# 耦合关系\n\n来源：x\n\n| 共用的数值或状态 | 耦合方式 | 约束 |\n|---|---|---|\n"
+                 "| 金币 | 共用数值 | 不能为负 |\n| 体力 | 共用数值 | 上限 100 |\n\n表后面的说明\n")
+
+
+def test_rows_block_replaces_by_key_and_appends(tmp_path):
+    (tmp_path / "wiki" / "modules").mkdir(parents=True)
+    (tmp_path / "wiki" / "耦合关系.md").write_text(COUPLING_PAGE, encoding="utf-8")
+    text = ("===== 文件：wiki/modules/商城.md =====\n# 商城\n===== 文件结束 =====\n"
+            "===== 改表：wiki/耦合关系.md =====\n| 共用的数值或状态 | 耦合方式 | 约束 |\n|---|---|---|\n"
+            "| **金币** | 共用数值 | 不能为负；R001 起还要封顶 |\n| 爆护线 | 共用数值 + 代码调用 | 严格小于鱼护 |\n| 体力 | 共用数值 | 上限 100 |\n"
+            "===== 改表结束 =====\n## 给人看的说明\n补了爆护线")
+    blocks, probs, note = steps.parse_blocks(RootOnly(tmp_path), text, ["wiki/*.md"], ["wiki/log.md"])
+    assert not probs and note == "补了爆护线"
+    page = dict(blocks)["wiki/耦合关系.md"]
+    lines = page.splitlines()
+    # 金币那行原地替换（加粗不影响认行），体力没变，爆护线加在表尾、表后面的说明原样保留
+    assert lines[6] == "| **金币** | 共用数值 | 不能为负；R001 起还要封顶 |" and lines[7] == "| 体力 | 共用数值 | 上限 100 |"
+    assert lines[8] == "| 爆护线 | 共用数值 + 代码调用 | 严格小于鱼护 |" and page.endswith("表后面的说明\n")
+    assert page.count("| 共用的数值或状态 |") == 1 and "# 商城\n" in dict(blocks)["wiki/modules/商城.md"]
+
+
+def test_rows_block_problems_and_three_cell_key(tmp_path):
+    (tmp_path / "wiki").mkdir()
+    (tmp_path / "wiki" / "耦合关系.md").write_text(COUPLING_PAGE, encoding="utf-8")
+    (tmp_path / "wiki" / "过时资料.md").write_text(
+        "# 过时资料\n\n| 资料 | 章节 | 过时的原文 | 被什么替代 | 现行规则在哪 | 日期 |\n|---|---|---|---|---|---|\n"
+        "| 设计.md | §2 | 鱼护 12 斤起 | R001 | 爆护.md | 11-28 |\n", encoding="utf-8")
+    ws = RootOnly(tmp_path)
+    text = ("===== 改表：wiki/耦合关系.md =====\n| 金币 | 少一格 |\n===== 改表结束 =====\n"
+            "===== 改表：wiki/modules/商城.md =====\n| a | b |\n===== 改表结束 =====\n"
+            "===== 改表：wiki/配置关联.md =====\n| a | b | c | d | 待确认 | x |\n===== 文件结束 =====\n"
+            "===== 改表：wiki/过时资料.md =====\n| 设计.md | §2 | 鱼护 12 斤起 | R001、R002 | 爆护.md | 11-30 |\n"
+            "| 设计.md | §2 | 爆护线 29 斤 | R001 | 爆护.md | 11-30 |\n===== 改表结束 =====\n")
+    blocks, probs, _ = steps.parse_blocks(ws, text, ["wiki/*.md"], [])
+    assert any("“金币”这行有 2 格，表头有 3 格" in p for p in probs)
+    assert any("只能用在这几张共用表" in p for p in probs) and any("还没有 wiki/配置关联.md" in p for p in probs)
+    old = dict(blocks)["wiki/过时资料.md"].splitlines()
+    # 过时资料按前三格认行：同一节同一句替换，同一节另一句是新的一行
+    assert old[-2] == "| 设计.md | §2 | 鱼护 12 斤起 | R001、R002 | 爆护.md | 11-30 |" and old[-1].startswith("| 设计.md | §2 | 爆护线 29 斤")
+    assert "wiki/耦合关系.md" not in dict(blocks)
+
+
+def test_rows_block_on_top_of_full_block_and_nothing_changed(tmp_path):
+    (tmp_path / "wiki").mkdir()
+    (tmp_path / "wiki" / "耦合关系.md").write_text(COUPLING_PAGE, encoding="utf-8")
+    ws = RootOnly(tmp_path)
+    full = COUPLING_PAGE.replace("| 体力 | 共用数值 | 上限 100 |\n", "")  # 整份写时删了体力
+    text = (f"===== 文件：wiki/耦合关系.md =====\n{full}===== 文件结束 =====\n"
+            "===== 改表：wiki/耦合关系.md =====\n| 鱼护 | 共用数值 | 基础 jin |\n===== 改表结束 =====\n")
+    blocks, probs, _ = steps.parse_blocks(ws, text, ["wiki/*.md"], [])
+    page = dict(blocks)["wiki/耦合关系.md"]
+    assert not probs and "体力" not in page and "| 鱼护 | 共用数值 | 基础 jin |" in page and len(blocks) == 1
+    # 改表块里的行和现有的一样：没有要写的文件，也不算“没找到文件块”
+    same = "===== 改表：wiki/耦合关系.md =====\n| 金币 | 共用数值 | 不能为负 |\n===== 改表结束 =====\n"
+    assert steps.parse_blocks(ws, same, ["wiki/*.md"], [])[:2] == ([], [])
+
+
+def test_output_rules_mention_rows_block_only_for_shared_tables():
+    assert "===== 改表：" in steps.output_rules(["wiki/*.md"], ["wiki/log.md"])
+    assert "改表" not in steps.output_rules(["autotest/用例清单.md"], [])
+
+
+# ── read_file：知识页不截断，全文已在提示词里的不重复给 ──
+
+def test_read_file_gives_whole_wiki_page_and_skips_what_prompt_has(tmp_path):
+    (tmp_path / "wiki").mkdir()
+    (tmp_path / "reqs").mkdir()
+    big = "| 行 | 约束 |\n" + "".join(f"| 第{i}行 | 约束{i} |\n" for i in range(600))
+    (tmp_path / "wiki" / "耦合关系.md").write_text(big, encoding="utf-8")
+    (tmp_path / "reqs" / "长.md").write_text("字" * 9000, encoding="utf-8")
+    ws = type("W", (), {"root": tmp_path, "access": "blackbox", "cfg": {}})()
+    run = steps.tool_runner(ws, 3000)
+    assert run("read_file", {"path": "wiki/耦合关系.md"}).strip() == big.strip()  # 以前截到 tool_chars，耦合表读不全
+    assert "后面还有" in run("read_file", {"path": "reqs/长.md"})  # 别的文件照旧按 tool_chars 截
+    small = steps.tool_runner(ws, 3000, page_limit=3000)  # 本地小模型：知识页也按它的 tool_chars
+    assert "后面还有" in small("read_file", {"path": "wiki/耦合关系.md"})
+    dup = steps.tool_runner(ws, 3000, prompt=f"# 资料\n===== wiki/耦合关系.md =====\n{big}\n")
+    r = dup("read_file", {"path": "wiki/耦合关系.md"})
+    assert "已经原样放在提示词里" in r and "改表" in r and len(r) < 300
+
+
 # ── OpenAI 兼容接口：本机假服务 ──
 
 class FakeOpenAI(BaseHTTPRequestHandler):
@@ -236,3 +319,33 @@ def test_hook_inside_hook_stops_after_two_levels(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("QA_HOOK_DEPTH", "0")
     workspace.run_hook(ws, "after_gen")
     assert "退出码 0" in capsys.readouterr().out
+
+
+# ── 提交时不带没审的知识库改动 ──
+
+def test_git_commit_leaves_unreviewed_wiki_for_wiki_commit(tmp_path, capsys):
+    import subprocess
+    from qakit import workspace
+
+    def git(*a):
+        return subprocess.run(["git", "-c", "core.quotepath=false", *a], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    (tmp_path / "wiki").mkdir()
+    (tmp_path / ".qa").mkdir()
+    (tmp_path / "wiki" / "爆护.md").write_text("旧规则\n", encoding="utf-8")
+    (tmp_path / "reqs.md").write_text("R001\n", encoding="utf-8")
+    git("init", "-q")
+    git("config", "user.email", "qa@localhost")
+    git("config", "user.name", "qa")
+    ws = type("W", (), {"root": tmp_path, "cfg": {}})()
+    assert workspace.git_commit(ws, "建立", wiki=True)
+    (tmp_path / "wiki" / "爆护.md").write_text("AI 改的新规则，还没审\n", encoding="utf-8")
+    (tmp_path / "wiki" / "新页.md").write_text("新页\n", encoding="utf-8")
+    (tmp_path / "reqs.md").write_text("R001 定稿\n", encoding="utf-8")
+    git("add", "wiki/爆护.md")  # 人自己 git add 过也不带上
+    assert workspace.git_commit(ws, "需求定稿")
+    assert git("show", "--name-only", "--format=", "HEAD").stdout.split() == ["reqs.md"]
+    assert "2 个没审的改动" in capsys.readouterr().out
+    assert sorted(workspace.wiki_pending(ws)) == ["wiki/新页.md", "wiki/爆护.md"]
+    assert not workspace.git_commit(ws, "什么都没改")  # 只有 wiki 改动：不提交，返回 False
+    assert workspace.git_commit(ws, "知识库：并入 R001", wiki=True)
+    assert not workspace.wiki_pending(ws) and "新规则" in git("show", "HEAD:wiki/爆护.md").stdout

@@ -467,10 +467,15 @@ def cmd_accept(args) -> int:
              "| 编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证 | 来源 | AI 原编号 |", "|---|---|---|---|---|---|---|---|"]
     for i, f in enumerate(final, 1):
         lines.append(f"| T{i:02d} | {f['point']} | {f['risk']} | {f['type']} | {f['basis']} | {f['verify']} | {f['src']} | {f['ai_no']} |")
+    old = read(d / "最终测试点.md") if (d / "最终测试点.md").exists() else ""
     write(d / "最终测试点.md", "\n".join(lines) + "\n")
     st = review_stats(rows, meta)
     gaps = coupling_gaps(ws, rid, final)
     meta_req = ws.req_meta(rid)
+    # 重新定稿、测试点变了：以前并进知识库的规则可能已经不对，要重新并（需求变更定稿也是这样）
+    if old and meta_req.get("merged") and md_tables(old)[-1:] != md_tables("\n".join(lines))[-1:]:
+        meta_req.pop("merged", None)
+        out("（这个需求以前并进过知识库，这次定稿的测试点变了：要重新并入，status 会提醒）")
     meta_req.update({**st, "time": now_iso(), "model": meta["模型名称"] or meta_req.get("model", ""), "final": len(final),
                      "coupling_gaps": gaps})
     record_cfg(ws, rid)

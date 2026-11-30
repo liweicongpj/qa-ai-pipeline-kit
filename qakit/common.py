@@ -155,18 +155,30 @@ def fit_parts(parts: list[str], budget: int, must: int = 1) -> list[str]:
     return res
 
 
+def md_cells(line: str) -> list[str]:
+    """Markdown 表格的一行拆成格子（不是表格行返回 []）。格子里转义的竖线 \\| 不算分隔，拆完还原成 |。"""
+    s = line.strip()
+    if not s.startswith("|"):
+        return []
+    s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
+
+
+def md_sep(cells: list[str]) -> bool:
+    """表头下面那行分隔（|---|:---:|）。"""
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c)
+
+
 def md_tables(text: str) -> list[list[list[str]]]:
     """拆出 Markdown 表格：每张表是若干行，每行是若干格（去掉分隔行）。
     格子里转义的竖线 \\| 不算分隔（照 Markdown 的规矩），拆完还原成 |：引用原文里的表格行时要用。"""
     tables, cur = [], []
     for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("|"):
-            s = s[1:]
-            if s.endswith("|") and not s.endswith("\\|"):
-                s = s[:-1]
-            cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
-            if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+        cells = md_cells(line)
+        if cells:
+            if not md_sep(cells):
                 cur.append(cells)
         elif cur:
             tables.append(cur)
