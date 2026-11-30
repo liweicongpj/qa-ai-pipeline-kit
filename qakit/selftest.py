@@ -20,6 +20,7 @@ from .reqs import cmd_accept, cmd_defect, cmd_req, cmd_review, defect_info, new_
 from .prompts import cmd_prompt, last_run, triage_target, untriaged_runs
 from .gen import bench_runs, cmd_bench
 from .steps import cmd_gen
+from . import clarify
 from .access import cmd_access, cmd_exec, cmd_impact
 from .autotest import cmd_autotest
 from .metrics import cmd_metrics
@@ -157,11 +158,28 @@ def cmd_selftest(args) -> int:
         w = Ws(root)
         new_req(w, "渔具店特惠", EXAMPLE / "需求-广告宝箱.md", ["广告领奖"], quiet=True)
         w.save()
+        d = Ws(root).req_dir("R002")
+        # 先澄清：没做澄清不让出测试点；AI 列问题；阻塞问题没答也不让出
+        assert cmd_gen(ns(what="testpoints", req="R002", model=None, force=False)) == 1 and not (d / "测试点.md").exists()
+        assert cmd_gen(ns(what="clarify", req="R002", model="假模型甲", force=False)) == 0
+        assert len(clarify.load(Ws(root), "R002")) == 2
+        assert cmd_gen(ns(what="testpoints", req="R002", model=None, force=False)) == 1, "阻塞问题没答，不该出测试点"
+        f = d / clarify.FILE
+        write(f, read(f).replace("| A：和别处一致 | 是 |  |", "| A：和别处一致 | 是 | A |"))
         assert cmd_gen(ns(what="testpoints", req="R002", model=None, force=False)) == 0
+        prompt = read(sorted((root / ".qa" / "gen").glob("*-testpoints*"))[-1] / "提示词.md")
+        assert "结论：A（即 弹提示）" in prompt and "Q02" in prompt, "澄清结论要放进出测试点的提示词"
+        # 需求原文改了：要重新澄清，答过的结论带回来
+        write(d / "需求.md", read(d / "需求.md") + "\n- 新加一条：每天最多领 5 次\n")
+        assert cmd_gen(ns(what="testpoints", req="R002", model=None, force=True)) == 1, "原文改了要先重新澄清"
+        assert cmd_gen(ns(what="clarify", req="R002", model="假模型甲", force=False)) == 0
+        assert clarify.load(Ws(root), "R002")[0]["answer"] == "A", "以前答过的结论要带回来"
+        assert cmd_gen(ns(what="testpoints", req="R002", model=None, force=True)) == 0
         assert cmd_review(ns(req="R002", force=False)) == 0
         assert "模型名称：假模型甲" in read(Ws(root).req_dir("R002") / "审核.md")  # 审核表自动记下是哪个模型出的
         return len(parse_points(Ws(root).req_dir("R002") / "测试点.md")) >= 4
     step("直接调模型生成测试点（假模型），记下用量", gen_flow)
+
 
     def bench_flow():
         w = Ws(root)
@@ -588,8 +606,9 @@ def cmd_selftest(args) -> int:
         w = Ws(root)
         rid = new_req(w, "自动流转", EXAMPLE / "需求-广告宝箱.md", ["广告领奖"], quiet=True).name.split("-")[0]
         w.save()
-        assert cmd_gen(g(what="testpoints", req=rid, model="自动甲", review=True)) == 0
+        assert cmd_gen(g(what="testpoints", req=rid, model="自动甲", review=True, no_clarify=True)) == 0
         assert (Ws(root).req_dir(rid) / "审核.md").exists()
+        assert "没做需求澄清" in read(Ws(root).req_dir(rid) / "测试点.md"), "跳过澄清要在测试点里注明"
         assert read(root / "hook_review.txt") == rid, "审核表生成后的钩子没触发"
         (root / "hook_review.txt").unlink()
         cfg = json.loads(read(root / CONFIG))
@@ -597,6 +616,18 @@ def cmd_selftest(args) -> int:
         write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
         return True
     step("每一步都能直接调模型：越权写文件被拦、检查不过让模型改、查资料、出错重试换模型、出测试点后自动出审核表并触发钩子", direct_flow)
+
+    def parallel_flow():
+        w = Ws(root)
+        a = new_req(w, "并行甲", EXAMPLE / "需求-广告宝箱.md", ["广告领奖"], quiet=True).name.split("-")[0]
+        w.save()
+        w = Ws(root)
+        b = new_req(w, "并行乙", EXAMPLE / "需求-广告宝箱.md", ["广告领奖"], quiet=True).name.split("-")[0]
+        w.save()
+        assert cmd_gen(ns(what="clarify", req=f"{a},{b}", model="假模型甲", parallel=2, force=False)) == 0
+        w = Ws(root)
+        return all(len(clarify.load(w, r)) == 2 and w.req_meta(r).get("clarify") for r in (a, b))
+    step("几个需求同时跑（列待确认问题 --parallel 2）：各自写完、状态不互相覆盖", parallel_flow)
 
     def blackbox_flow():
         bb = tmp / "无代码权限"

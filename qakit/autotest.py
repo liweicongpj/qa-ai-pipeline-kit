@@ -90,9 +90,9 @@ class Target:
             self.log.close()
 
 
-def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None) -> dict:
+def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, nodes: list[str] | None = None) -> dict:
     tests_dir = ws.auto / t["tests"]
-    cmd = [sys.executable, "-m", "pytest", str(tests_dir), "-q", "-p", "no:cacheprovider", "--rootdir", str(ws.auto), "--junitxml", str(junit)]
+    cmd = [sys.executable, "-m", "pytest", *(nodes or [str(tests_dir)]), "-q", "-p", "no:cacheprovider", "--rootdir", str(ws.auto), "--junitxml", str(junit)]
     if kexpr:
         cmd += ["-k", kexpr]
     if tname == "default" and len(ws.cfg["targets"]) > 1:
@@ -100,14 +100,30 @@ def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None) -> d
     # 不写编译缓存：Python 只按“文件大小 + 修改时间（精确到秒）”判断缓存过没过期，
     # 一秒内改了用例或不变量、长度又刚好没变，就会跑到旧代码
     r = run(cmd, cwd=ws.auto, env=sub_env({"QA_TARGET_URL": t["base_url"], "QA_TARGET": tname, "PYTHONDONTWRITEBYTECODE": "1"}), timeout=3600)
-    res = {"exit": r.returncode, "tests": [], "failed": [], "output": (r.stdout or "") + (r.stderr or "")}
+    res = {"exit": r.returncode, "tests": [], "failed": [], "xfailed": [], "xpassed": [], "skipped": [], "output": (r.stdout or "") + (r.stderr or "")}
     if junit.exists():
         for tc in ET.parse(junit).getroot().iter("testcase"):
             tid = f"{tc.get('classname')}::{tc.get('name')}"
             res["tests"].append(tid)
-            if tc.find("failure") is not None or tc.find("error") is not None:
+            sk = tc.find("skipped")
+            fail = tc.find("failure")
+            if fail is not None and "XPASS(strict)" in (fail.get("message") or "") + (fail.text or ""):
+                # 标了“等实现”的用例通过了：功能做好了，去掉 xfail 标记、对应缺陷可以验证关闭（不算普通失败）
+                res["xpassed"].append({"id": tid, "reason": re.sub(r"^\[XPASS\(strict\)\]\s*", "", (fail.get("message") or "").strip())[:300]})
+            elif fail is not None or tc.find("error") is not None:
                 res["failed"].append(tid)
+            elif sk is not None and sk.get("type") == "pytest.xfail":
+                # 标了 xfail 的用例失败了：pytest 不算失败，但它多半就是一个缺陷（用例自己说的“已知缺陷”）。单独列出来，归因时一起看
+                res["xfailed"].append({"id": tid, "reason": (sk.get("message") or "").strip()[:300]})
+            elif sk is not None:
+                res["skipped"].append({"id": tid, "reason": (sk.get("message") or "").strip()[:300]})
     return res
+
+
+def node_path(ws: Ws, tid: str) -> str:
+    """junit 里的用例名（tests.test_x::test_y）换成 pytest 认的路径（autotest/tests/test_x.py::test_y）。"""
+    mod, _, name = tid.partition("::")
+    return str(ws.auto / (mod.replace(".", "/") + ".py")) + (f"::{name}" if name else "")
 
 
 def cmd_autotest(args) -> int:
@@ -142,8 +158,17 @@ def cmd_autotest(args) -> int:
             return 1
         started = Target(ws, t).__enter__()
     t0 = time.monotonic()
+    nodes = None
+    if getattr(args, "rerun", False):
+        last = next((x for x in reversed(ws.state["autotest"]["runs"]) if x.get("target", "default") == tname), None)
+        ids = (last["failed"] + [x["id"] for x in last.get("xfailed") or []]) if last else []
+        if not ids:
+            out("上次运行没有失败、也没有等实现（xfail）的用例，不用重跑。全部重跑：autotest run")
+            return 0
+        nodes = [node_path(ws, i) for i in ids]
+        out(f"只重跑上次失败和等实现的 {len(ids)} 个用例（{last['dir']}）……")
     try:
-        res = run_pytest(ws, tname, t, run_dir / "junit.xml", args.k)
+        res = run_pytest(ws, tname, t, run_dir / "junit.xml", args.k, nodes)
     finally:
         if started:
             started.__exit__()
@@ -160,11 +185,15 @@ def cmd_autotest(args) -> int:
             untriaged_fix = fixed
     summary = {"time": now_iso(), "target": tname, "dir": ws.rel(run_dir), "total": len(res["tests"]), "failed": sorted(failed),
                "new_failed": sorted(failed - prev_failed), "fixed": fixed, "untriaged_fix": untriaged_fix,
+               "xfailed": res["xfailed"], "xpassed": res["xpassed"], "skipped": len(res["skipped"]), "rerun": bool(nodes),
                "seconds": round(time.monotonic() - t0, 1), "k": args.k}
     runs.append(summary)
     del runs[:-100]
     ws.save()
-    lines = [f"# 接口自动化运行 {st}", "", f"被测服务：{tname}（{t['base_url']}）　用例 {summary['total']} 个，失败 {len(failed)} 个，用时 {summary['seconds']} 秒" +
+    xf, sk, xp = res["xfailed"], res["skipped"], res["xpassed"]
+    lines = [f"# 接口自动化运行 {st}", "", f"被测服务：{tname}（{t['base_url']}）　用例 {summary['total']} 个，失败 {len(failed)} 个" +
+             (f"，标了预期失败（xfail）的 {len(xf)} 个" if xf else "") + (f"，等实现的用例现在通过了 {len(xp)} 个" if xp else "") +
+             (f"，跳过 {len(sk)} 个" if sk else "") + f"，用时 {summary['seconds']} 秒" + ("（只重跑了上次失败和等实现的）" if nodes else "") +
              (f"（筛选：-k {args.k}）" if args.k else ""), ""]
     if prev:
         lines += [f"和上次（{prev['time']}）比：新失败 {len(summary['new_failed'])} 个，修好 {len(summary['fixed'])} 个", ""]
@@ -173,16 +202,33 @@ def cmd_autotest(args) -> int:
                   f"请补上：为什么失败、改了什么、原来的预期为什么不对 → {qa_cmd()} prompt triage", ""]
     if failed:
         lines += ["## 失败的用例", ""] + [f"- {x}" + ("（新）" if x in summary["new_failed"] else "") for x in sorted(failed)] + [""]
+    if xp:
+        lines += ["## 等实现的用例现在通过了：功能做好了", "",
+                  f"去掉这些用例的 xfail 标记；对应的缺陷可以验证关闭。之后照常 {qa_cmd()} autotest run。", ""]
+        lines += [f"- {x['id']}：{x['reason']}" for x in xp] + [""]
+    if xf:
+        lines += ["## 标了预期失败（xfail）的用例：等实现的、已知缺陷", "",
+                  "用例自己声明“这里现在还不对”（需求定了代码还没改、或缺陷已登记），pytest 不算失败；列在这里免得被忘掉。"
+                  f"代码或配置改了以后全部用例重跑一遍（{qa_cmd()} autotest run），等实现的做好了会单独列出来、改坏了的会列成新失败；"
+                  "没写“等实现”或缺陷编号的，归因时会一起判断。", ""]
+        lines += [f"- {x['id']}：{x['reason'] or '（没写原因）'}" for x in xf] + [""]
+    if sk:
+        reasons = {}
+        for x in sk:
+            reasons.setdefault(x["reason"] or "（没写原因）", []).append(x["id"])
+        lines += [f"## 跳过的用例（{len(sk)} 个，这部分没测到）", ""]
+        lines += [f"- {r}：{len(ids)} 个（{'、'.join(i.split('::')[-1] for i in ids[:5])}{'…' if len(ids) > 5 else ''}）"
+                  for r, ids in sorted(reasons.items(), key=lambda kv: -len(kv[1]))] + [""]
     if summary["total"] == 0:
         lines += ["没跑出任何用例，看 pytest输出.txt。", ""]
     write(run_dir / "摘要.md", "\n".join(lines))
     out("\n".join(lines[2:]).strip())
     out("")
-    if failed:
+    if failed or xf:
         out(f"下一步：归因（工作区里的 AI 用 {qa_cmd()} prompt triage，或直接调模型 {qa_cmd()} gen triage --model <模型>），人确认后，真缺陷用 {qa_cmd()} defect new 登记。")
     out(f"明细：{run_dir}")
     git_commit(ws, f"接口自动化：{tname} 运行 {st}，用例 {summary['total']} 个，失败 {len(failed)} 个")
     run_hook(ws, "after_autotest", {"QA_RUN_DIR": str(run_dir), "QA_FAILED": len(failed), "QA_TOTAL": summary["total"]})
     if not summary["total"]:
         return 1
-    return 1 if failed and getattr(args, "exit_code", False) else 0  # Jenkins 靠退出码判断：加 --exit-code 时有失败就返回 1
+    return 1 if (failed or xp) and getattr(args, "exit_code", False) else 0  # Jenkins 靠退出码判断：加 --exit-code 时有失败就返回 1

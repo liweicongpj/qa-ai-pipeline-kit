@@ -413,7 +413,13 @@ def _mock(m: dict, system: str, user: str, cwd, tools=None, run_tool=None, max_t
             r.extra["tool_calls"] = [{k: v for k, v in c.items() if k != "first"} for c in calls]
         return r
     seed = int(hashlib.sha256((m.get("seed", "") + user[:200]).encode()).hexdigest(), 16)
-    if "测试点" in user:
+    if step == "clarify":  # 需求澄清：两个问题，一个阻塞
+        text = ("| 编号 | 类型 | 问题 | 为什么要问 | 依据 | 可选答案 | AI 建议 | 阻塞 | 结论 |\n|---|---|---|---|---|---|---|---|---|\n"
+                f"| Q01 | 缺口 | 次数用完以后再领怎么提示（假模型{m.get('seed', '')}） | 不定就没法判提示对不对 | wiki/risks/风险清单.md | "
+                "A. 弹提示 B. 按钮置灰 | A：和别处一致 | 是 |  |\n"
+                "| Q02 | 口径 | 跨 0 点的次数算哪天 | 影响边界测试点 | wiki/risks/风险清单.md | A. 按领取时刻 B. 按看完时刻 | A | 否 |  |\n\n"
+                "## 说明\n假模型列了 2 个问题，1 个阻塞。\n")
+    elif "测试点" in user:
         n = 4 + seed % 4
         rows = ["| 编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证 |", "|---|---|---|---|---|---|"]
         samples = ["同一凭据重复提交只生效一次", "两个请求并发只成交一笔", "回包丢失后用原凭据重试", "跨 0 点的次数归属",

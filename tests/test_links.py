@@ -232,11 +232,15 @@ def test_link_page_confirm_add_and_reject(tmp_path, capsys):
 
 # ── 本地小模型装不下时压短提示词 ──
 
-def test_fit_parts_keeps_small_parts_and_tail_lines():
-    from qakit.common import fit_parts
-    small, wiki = "耦合表。" * 50, "知识库内容。" * 3000
-    retrieved = "检索段落。" * 3000 + "\n历史缺陷里出过的问题要写进测试点。"
-    a, b, c = fit_parts([small, wiki, retrieved], 12000)
-    assert a == small and len(a) + len(b) + len(c) <= 12000
-    assert c.endswith("历史缺陷里出过的问题要写进测试点。") and "没放进来" in b
+def test_fit_parts_keeps_core_and_drops_from_the_end():
+    import pytest
+    from qakit.common import QaError, fit_parts
+    core, wiki = "需求原文。" * 500, "知识库内容。" * 3000
+    retrieved = "检索段落。" * 3000
+    a, b, c = fit_parts([core, wiki, retrieved], 12000)
+    assert a == core and len(a) + len(b) + len(c) <= 12000       # 核心一个字不动
+    assert "没放进来" in b and b.startswith("知识库内容")             # 放不下的那份留开头、注明截掉了多少
+    assert "舍掉了" in c or c == ""                                  # 再往后的整份舍掉
     assert fit_parts(["短"], 100) == ["短"]
+    with pytest.raises(QaError):                                      # 核心本身装不下：报错，不悄悄截断
+        fit_parts([core * 10, wiki], 12000)

@@ -62,7 +62,7 @@
 | 向量模型（本地 Ollama） | `python qa.py embed set ollama --model bge-m3`、`embed test` |
 | 手工执行记录 | `python qa.py exec R001 --round v1.0` |
 | 按代码改动推荐回归范围（完整代码权限） | `python qa.py impact --range v1.2..v1.3` |
-| 交给 AI 的任务说明 | `python qa.py prompt <wiki-build [--module 模块] / wiki-update / testpoints R001 / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / triage / feedback>` |
+| 交给 AI 的任务说明 | `python qa.py prompt <wiki-build [--module 模块] / wiki-update / clarify R001 / testpoints R001 / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / triage / feedback>` |
 | 模块清单（统一模块名、整理进度） | `python qa.py modules`；需求涉及哪些模块：`python qa.py req modules R001 [--set 模块1,模块2]` |
 | 知识库检查 / 提交 / 待确认清单 | `python qa.py wiki check` / `python qa.py wiki commit -m "说明"` / `python qa.py wiki todo` |
 | 项目仓库（自动上传） | `python qa.py remote set <私有仓库地址>`；第一次登录 `python qa.py sync`（在用户自己的终端里运行） |

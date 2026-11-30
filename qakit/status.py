@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -67,6 +68,28 @@ def target_tests(ws: Ws, tname: str) -> list[Path]:
     others = [(ws.auto / ws.target(n)[1]["tests"]).resolve() for n in ws.cfg["targets"] if n != tname]
     others = [o for o in others if o != base and base in o.parents]
     return [p for p in base.rglob("test_*.py") if not any(o in p.resolve().parents for o in others)] if base.exists() else []
+
+
+def changed_since(ws: Ws, since: float) -> str:
+    """被测代码或配置表在某个时间以后改过没有：返回“代码”“配置”“代码和配置”或空串。代码看 source_paths 里 git 的最后提交时间（不是 git 仓库就看文件修改时间）。"""
+    import subprocess  # noqa: E402
+    what = []
+    for p in ws.cfg.get("source_paths") or []:
+        try:
+            r = subprocess.run(["git", "-C", p, "log", "-1", "--format=%ct"], capture_output=True, text=True, timeout=20)
+            ts = float(r.stdout.strip() or 0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            ts = 0
+        if ts > since:
+            what.append("代码")
+            break
+    from .corpus import all_corpora  # noqa: E402
+    import qa_index  # noqa: E402
+    for c in all_corpora(ws):
+        if c["kind"] == "config" and any(f.stat().st_mtime > since for f in qa_index.corpus_files(c)):
+            what.append("配置")
+            break
+    return "和".join(what)
 
 
 def daily(ws: Ws) -> list[str]:
@@ -135,6 +158,14 @@ def daily(ws: Ws) -> list[str]:
         _, t = ws.target(tname)
         lr = next((x for x in reversed(ws.state["autotest"]["runs"]) if x.get("target", "default") == tname), None)
         tests = list((ws.auto / t["tests"]).rglob("test_*.py"))
+        if lr and lr.get("xfailed"):
+            since = datetime.fromisoformat(lr["time"]).timestamp()
+            changed = changed_since(ws, since)
+            if changed:
+                reqs = sorted(set(re.findall(r"R\d{3,}", " ".join(x.get("reason", "") for x in lr["xfailed"]))))
+                todo.append(f"{tname} 有 {len(lr['xfailed'])} 个等实现 / 已知缺陷的用例" + (f"（{'、'.join(reqs)}）" if reqs else "") +
+                            f"，上次运行后{changed}改过了：功能可能做好了，全部用例重跑一遍（改动可能把原来好的弄坏）→ {qa_cmd()} autotest run" +
+                            ("" if tname == "default" else f" --target {tname}") + "（也可以挂到提交钩子上自动跑）")
         if lr:
             if tests and max(p.stat().st_mtime for p in tests) > datetime.fromisoformat(lr["time"]).timestamp():
                 todo.append(f"{tname} 的用例在上次运行后改过，重跑 → {qa_cmd()} autotest run" + ("" if tname == "default" else f" --target {tname}"))

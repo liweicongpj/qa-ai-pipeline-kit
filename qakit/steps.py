@@ -25,23 +25,26 @@ from pathlib import Path
 
 import qa_models
 
-from .common import PART, QaError, fit_parts, now_iso, out, qa_cmd, read, render, run, stamp, strip_fence, sub_env, today, write
+from .common import PART, QaError, bigrams, fit_parts, now_iso, out, qa_cmd, read, render, run, stamp, strip_fence, sub_env, today, write
 from .workspace import Ws, run_hook, ws_from_args
 from .corpus import LINK_PAGE, all_links, in_req_dir, index_path, link_page_rows, open_index, retrieved_context
 from .wiki import coupling_gaps, coupling_text, module_catalog, wiki_check
 from .reqs import make_review, parse_points, pending_change
 from .prompts import PROMPTS, StepSkip, prompt_values
-from .gen import build_testpoints_prompt, build_triage_prompt, log_call, usage_line, wiki_context
+from .gen import build_req_prompt, build_triage_prompt, log_call, usage_line, wiki_context
 from .ingest import redact_text
+from . import clarify
 
 GEN_DEFAULTS = {"retries": 2, "retry_wait": 5, "repair_rounds": 2, "max_tool_turns": 10, "tool_chars": 12000, "step_timeout": 1800}
 WIKI_ALLOW, WIKI_DENY = ["wiki/*.md"], ["wiki/log.md"]
+XREF_ALLOW = ["wiki/耦合关系.md", "wiki/risks/*.md", "wiki/过时资料.md", "wiki/配置关联.md"]
 STEPS = {
     # mode：single = 模型输出就是那一个文件的正文；files = 按文件块输出，可以改多个文件
+    "clarify": {"mode": "single", "title": "列待确认问题（需求澄清）"},
     "testpoints": {"mode": "single", "title": "生成测试点"},
     "triage": {"mode": "single", "title": "失败归因"},
     "wiki-lint": {"mode": "single", "title": "知识库内容检查"},
-    "wiki-build": {"mode": "files", "title": "整理知识库", "allow": WIKI_ALLOW, "deny": WIKI_DENY},
+    "wiki-build": {"mode": "files", "title": "整理知识库", "allow": lambda v: XREF_ALLOW if v.get("xref") else WIKI_ALLOW, "deny": WIKI_DENY},
     "wiki-update": {"mode": "files", "title": "按资料变化更新知识库", "allow": WIKI_ALLOW, "deny": WIKI_DENY},
     # may_be_empty：模型可以判断“没有要改的”，只写说明不输出文件
     "wiki-merge": {"mode": "files", "title": "定稿需求的新规则并进知识库", "allow": WIKI_ALLOW, "deny": WIKI_DENY, "may_be_empty": True},
@@ -49,6 +52,7 @@ STEPS = {
     "req-change": {"mode": "files", "title": "需求变更：测试点变更和回归", "allow": lambda v: [f"{v['change_dir']}/测试点变更.md"]},
     "cfg-check": {"mode": "files", "title": "配置出来后校对测试点和用例", "allow": lambda v: [f"{v['req_dir']}/最终测试点.md", "autotest/*.py"],
                   "deny": ["autotest/conftest.py"]},
+    "api-doc": {"mode": "files", "title": "对照代码补全接口文档", "allow": lambda v: [f"{v['api_dir']}/接口补充_AI.md"]},
     "tests-plan": {"mode": "files", "title": "设计接口用例清单", "allow": ["autotest/用例清单.md", "autotest/组合因素.md"]},
     "tests-write": {"mode": "files", "title": "写接口用例代码", "allow": lambda v: [f"{v['tests_dir']}/test_*.py", "autotest/invariants.py"]},
 }
@@ -90,8 +94,10 @@ SOURCE_TOOLS = [
                                                  "lines": {"type": "integer", "description": "读多少行，默认 200，最多 400"}},
                 "required": ["path"]}},
 ]
-CODE_EXT = {".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".cs", ".lua", ".java", ".kt", ".go", ".cpp", ".cc", ".c", ".h", ".hpp",
-            ".php", ".rb", ".rs", ".swift", ".m", ".gd", ".json", ".yaml", ".yml", ".xml", ".proto", ".sql", ".md"}
+# 要搜的代码后缀：漏一种，模型就会以为那些文件“不存在”（以前漏了 .mts，模型说造数据的脚本不在仓库里）
+CODE_EXT = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".cs", ".lua", ".java", ".kt", ".kts",
+            ".scala", ".groovy", ".gradle", ".go", ".dart", ".cpp", ".cc", ".c", ".h", ".hpp", ".php", ".rb", ".rs", ".swift", ".m", ".mm",
+            ".gd", ".sh", ".ps1", ".bat", ".json", ".yaml", ".yml", ".toml", ".ini", ".xml", ".proto", ".sql", ".md"}
 CODE_SKIP = {".git", ".svn", "node_modules", "__pycache__", ".qa", "dist", "build", "library", "temp", "out", ".next", "coverage",
              "venv", ".venv", "bin", "obj", "Library", "Temp", "Logs"}
 # 代码内容会发给模型：隐藏文件（.env 等）和像密钥的文件不读，读出来的内容再脱敏一遍
@@ -356,6 +362,143 @@ def config_links_context(ws: Ws, query: str, n: int = 6) -> str:
         idx.close()
 
 
+XREF_HEAD = re.compile(r"依赖|耦合|关联|共用|配置|联动|影响|上下游|数据流|流转|和其他模块")
+
+
+def xref_context(ws: Ws) -> str:
+    """交叉补全的资料：几张共用表整份，加上每个模块页里讲依赖、耦合、配置的小节（不放整页，一页最多 2500 字）。"""
+    shared = []
+    for rel in ("模块清单.md", "耦合关系.md", "过时资料.md", "配置关联.md"):
+        p = ws.wiki / rel
+        if p.exists():
+            shared.append(f"===== wiki/{rel} =====\n{read(p).strip()}\n")
+    for p in sorted((ws.wiki / "risks").glob("*.md")) if (ws.wiki / "risks").exists() else []:
+        shared.append(f"===== wiki/{p.relative_to(ws.wiki).as_posix()} =====\n{read(p).strip()}\n")
+    secs = []
+    for p in sorted((ws.wiki / "modules").glob("*.md")) if (ws.wiki / "modules").exists() else []:
+        text = read(p)
+        picked, cur, keep = [], [], False
+        for line in text.splitlines():
+            if re.match(r"^#{2,3}\s", line):
+                if keep and cur:
+                    picked.append("\n".join(cur))
+                cur, keep = [line], bool(XREF_HEAD.search(line))
+            elif keep:
+                cur.append(line)
+        if keep and cur:
+            picked.append("\n".join(cur))
+        body = "\n\n".join(picked).strip()
+        secs.append(f"===== wiki/modules/{p.name}（只摘了讲依赖、耦合、配置的小节，全文用 read_file） =====\n" +
+                    (clip(body, 2500) if body else "（这页没有讲依赖、耦合、配置的小节）") + "\n")
+    return PART.join(["## 几张共用表（整份）\n\n" + "\n".join(shared), "## 各模块页里讲依赖、耦合、配置的小节\n\n" + "\n".join(secs)])
+
+
+API_INFRA = re.compile(r"造|夹具|准备|重置|清档|调时钟|拨钟|时钟|debug|前置|限制|坑|约定|鉴权|账号|openid|通用|错误码|幂等")
+
+
+def doc_digest(ws: Ws, p: Path, query: str, budget: int) -> str:
+    """长文档（接口文档动辄几万字）放进提示词的办法：全部小节的目录 + 测试脚手架类小节（造数据、重置、调时钟、前置限制）
+    + 和这次内容最相关的小节，按原来的顺序拼，放到 budget 为止；没放进来的小节在目录里标出来，要看用 read_file 读。"""
+    text = read(p)
+    rel = ws.rel(p)
+    if len(text) <= budget:
+        return f"===== {rel} =====\n{text.strip()}\n"
+    secs, cur, head = [], [], "（开头）"
+    for line in text.splitlines():
+        if re.match(r"^#{1,4}\s", line) and cur:
+            secs.append((head, "\n".join(cur)))
+            cur, head = [], line.strip()
+        elif re.match(r"^#{1,4}\s", line):
+            head = line.strip()
+        cur.append(line)
+    if cur:
+        secs.append((head, "\n".join(cur)))
+    q = bigrams(query)
+    toc = "\n".join(f"- {h}" for h, _ in secs)
+    room = max(0, budget - len(toc) - 400)
+    infra = [i for i, (h, _) in enumerate(secs) if i == 0 or API_INFRA.search(h)]
+    rest = sorted((i for i in range(len(secs)) if i not in infra), key=lambda i: -len(q & bigrams(secs[i][1])))
+    keep, used = set(), 0
+    for i in infra + rest:
+        n = len(secs[i][1])
+        if used + n <= room:
+            keep.add(i)
+            used += n
+    body = "\n\n".join(secs[i][1] for i in sorted(keep))
+    left = [secs[i][0] for i in range(len(secs)) if i not in keep]
+    return (f"===== {rel}（共 {len(text)} 字，太长：先列全部小节，再放造数据、调时钟这类脚手架小节和与这次用例最相关的小节；"
+            f"没放进来的 {len(left)} 节要看用 read_file 读这个文件） =====\n### 全部小节\n{toc}\n\n" + body +
+            (f"\n\n（没放进来的小节：{'；'.join(left[:40])}{'…' if len(left) > 40 else ''}）" if left else "") + "\n")
+
+
+def api_section(ws: Ws, target: str, query: str, budget: int = 60000, skip: tuple[str, ...] = ()) -> str:
+    files = [p for p in ws.api_files(target) if p.name not in skip]
+    if not files:
+        return "（没有）"
+    each = max(15000, budget // len(files))
+    return "\n".join(doc_digest(ws, p, query, each) for p in files)
+
+
+def final_point_ids(ws: Ws) -> set[str]:
+    """所有已定稿需求的测试点编号（R001-T03 这种），检查用例文档字符串里写的编号是不是真的。"""
+    ids = set()
+    for d in ws.req_dirs():
+        f = d / "最终测试点.md"
+        if f.exists():
+            rid = d.name.split("-")[0]
+            ids |= {f"{rid}-{p['no'].strip()}" for p in parse_points(f) if p.get("no")}
+    return ids
+
+
+def check_test_files(ws: Ws, files: list[Path]) -> tuple[list[str], list[str]]:
+    """写完用例的静态检查：返回 (要发回去改的问题, 只提醒人的话)。
+    - 文档字符串里引用的测试点编号必须在定稿测试点里真的有（以前模型照抄提示词里的例子“R002-T03”，结果全对不上）
+    - 跳过、预期失败要写原因；预期失败只给“需求定了、代码还没改”的（原因里写需求编号和“等实现”）或已登记的缺陷（写 D 编号）
+    - 接口文档在、却写“等接口”的，提醒人看看是不是没读完整接口文档"""
+    import ast
+    probs, notes = [], []
+    known = final_point_ids(ws)
+    has_api = any(True for t in ws.cfg.get("targets", {}) for _ in ws.api_files(t))
+    for p in files:
+        if p.suffix != ".py" or not p.name.startswith("test_"):
+            continue
+        try:
+            tree = ast.parse(read(p))
+        except SyntaxError:
+            continue  # 语法错误另有检查
+        bad_ids, no_reason, bad_xfail, wait_api = [], [], [], []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+                continue
+            doc = ast.get_docstring(node) or ""
+            refs = re.findall(r"\bR\d{3,}-T\d+\b", doc)
+            bad_ids += [r for r in refs if known and r not in known]
+            for dec in node.decorator_list:
+                src = ast.unparse(dec) if hasattr(ast, "unparse") else ""
+                if not re.search(r"mark\.(skip|xfail)", src):
+                    continue
+                reason = re.search(r"reason\s*=\s*(['\"])(.*?)\1", src, re.S)
+                why = reason.group(2) if reason else (re.search(r"\((['\"])(.*?)\1", src).group(2) if re.search(r"\((['\"])(.*?)\1", src) else "")
+                if not why.strip():
+                    no_reason.append(node.name)
+                elif "xfail" in src and not (re.search(r"等实现", why) and re.search(r"R\d{3,}", why)) and not re.search(r"\bD\d{3,}\b", why):
+                    bad_xfail.append(node.name)
+                elif "skip" in src and "等接口" in why and has_api:
+                    wait_api.append(node.name)
+        rel = ws.rel(p)
+        if bad_ids:
+            probs.append(f"{rel}：文档字符串里的测试点编号在定稿测试点里找不到：{'、'.join(sorted(set(bad_ids))[:10])}。"
+                         f"要写用例对应的真实编号（需求编号-最终测试点编号，例如 {sorted(known)[0] if known else 'R001-T03'}）")
+        if no_reason:
+            probs.append(f"{rel}：这些用例标了 skip / xfail 却没写 reason：{'、'.join(no_reason[:10])}")
+        if bad_xfail:
+            probs.append(f"{rel}：这些用例标了 xfail，但原因里没写“等实现”和需求编号、也没写缺陷编号：{'、'.join(bad_xfail[:10])}。"
+                         "xfail 只给“需求定了、代码或配置还没改”的（reason 写“等实现：R001 …”）和已登记的缺陷（写 D 编号）；新发现的问题不要标 xfail，让它失败")
+        if wait_api:
+            notes.append(f"{rel}：{len(wait_api)} 个用例写着“等接口”（{'、'.join(wait_api[:5])}…），可接口文档是有的：人审时看看是不是没读完整接口文档（造数据、调时钟的办法常在后面几节）")
+    return probs, notes
+
+
 def test_names(ws: Ws) -> str:
     names = []
     for p in sorted(ws.auto.rglob("test_*.py")):
@@ -368,19 +511,24 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
     mods = [m for m in re.split(r"[、,，]", v.get("modules", "")) if m and "没标模块" not in m]
     if step in ("wiki-build", "wiki-update", "wiki-merge", "feedback", "wiki-lint"):
         if step == "wiki-build":
+            if v.get("xref"):
+                return xref_context(ws)
             query = " ".join(v.get("scope_modules") or []) or "模块"
+            # 顺序有讲究：每批都一样的（资料概况）放最前面，模型服务的提示词缓存能命中（按 1/10 计价）；
+            # 每批都变的（现在的知识库、这批模块的检索结果）放后面
             parts = [f"## 资料概况\n\n{corpus_overview(ws)}"]
+            raws = ws.raw_files()
+            if raws and index_path(ws).exists():  # 建了索引的：原文靠检索和工具查，这里只列文件名
+                parts.append("## raw/ 里的原始资料（要看全文用 read_file）\n\n" + "\n".join(f"- {ws.rel(p)}" for p in raws))
+            elif raws:
+                parts.append(f"## raw/ 里的原始资料\n\n{file_section(ws, raws, 80000)}")
+            # 已有知识库：共用表整份放（要改它们就得看到现有内容），本批模块已有的页整页放；别的模块页只放一点、其余列目录（要看用 read_file）
+            wiki, _ = wiki_context(ws, query, v.get("scope_modules") or [], budget=15000, shared=True)
+            parts.append(f"## 现在的知识库（共用的几张表、这次范围里已有的页；别的模块页列了目录）\n\n{wiki}")
             for m in (v.get("scope_modules") or [])[:5]:
                 alias = next((x["aliases"] for x in module_catalog(ws) if x["name"] == m), [])
                 parts.append(f"## 检索到的和“{m}”相关的资料\n\n{retrieved_context(ws, ' '.join([m] + alias), budget=25000)}")
                 parts.append(f"## 可能和“{m}”有关的配置表，以及框架自动认出的表间关联\n\n{config_links_context(ws, ' '.join([m] + alias))}")
-            raws = ws.raw_files()
-            if raws and index_path(ws).exists():  # 建了索引的：原文靠上面的检索和工具查，这里只列文件名
-                parts.append("## raw/ 里的原始资料（要看全文用 read_file）\n\n" + "\n".join(f"- {ws.rel(p)}" for p in raws))
-            elif raws:
-                parts.append(f"## raw/ 里的原始资料\n\n{file_section(ws, raws, 80000)}")
-            wiki, _ = wiki_context(ws, query, v.get("scope_modules") or [], budget=60000)
-            parts.append(f"## 现在的知识库（和这次范围相关的页）\n\n{wiki}")
             return PART.join(parts)
         if step == "wiki-update":
             parts = [f"## 变化的资料\n\n{v['changes']}"]
@@ -399,7 +547,7 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
                     finally:
                         idx.close()
                 parts.append("## 资料文件夹里新增和改动的文档（索引里转好的文字）\n\n" + ("\n".join(texts) or "（读不到，用 read_doc 按文件名读）"))
-            wiki, _ = wiki_context(ws, v["changes"], [])
+            wiki, _ = wiki_context(ws, v["changes"], [], shared=True)
             parts.append(f"## 现在的知识库\n\n{wiki}")
             return PART.join(parts)
         if step == "wiki-merge":
@@ -407,13 +555,14 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
             req_text = read(d / "需求.md")
             q = read(d / "测试点.md") if (d / "测试点.md").exists() else ""
             ask = q[q.find("需要和策划确认的问题"):] if "需要和策划确认的问题" in q else "（没有）"
-            wiki, _ = wiki_context(ws, req_text, mods)
-            return PART.join([f"## 需求原文\n\n{clip(req_text, 30000)}", f"## 最终测试点\n\n{clip(read(d / '最终测试点.md'), 40000)}",
+            wiki, _ = wiki_context(ws, req_text, mods, shared=True)
+            return PART.join([f"## 需求原文\n\n{clip(req_text, 30000)}\n\n### 需求澄清的结论（人答的，和需求原文同等效力）\n\n{v.get('clarified') or clarify.conclusions(ws, v['req'])}",
+                                f"## 最终测试点\n\n{clip(read(d / '最终测试点.md'), 40000)}",
                                 f"## 出测试点时列的“需要和策划确认的问题”\n\n{clip(ask, 8000)}",
                                 f"## 资料里可能被这个需求替代的旧规则（检索）\n\n{retrieved_context(ws, req_text[:3000], budget=20000, exclude=d)}",
                                 f"## 现在的知识库\n\n{wiki}"])
         if step == "feedback":
-            wiki, _ = wiki_context(ws, v["items"], [])
+            wiki, _ = wiki_context(ws, v["items"], [], shared=True)
             return f"## 现在的知识库\n\n{wiki}"
         wiki, _ = wiki_context(ws, "", [])
         return f"## 现在的知识库\n\n{wiki}" + PART + "## raw/ 里的资料\n\n" + ("\n".join(f"- {ws.rel(p)}" for p in ws.raw_files()) or "（没有）")
@@ -421,7 +570,8 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
         d, cdir = ws.root / v["req_dir"], ws.root / v["change_dir"]
         change = read(cdir / "需求改动.md")
         wiki, _ = wiki_context(ws, change, mods)
-        return PART.join([f"## 需求改动（新旧对比）\n\n{clip(change, 30000)}", f"## 新的需求原文\n\n{clip(read(d / '需求.md'), 30000)}",
+        return PART.join([f"## 需求改动（新旧对比）\n\n{clip(change, 30000)}",
+                            f"## 新的需求原文\n\n{clip(read(d / '需求.md'), 30000)}\n\n### 以前澄清的结论（需求改了以后可能要重新确认）\n\n{clarify.conclusions(ws, v['req'])}",
                             f"## 本需求的最终测试点\n\n{clip(read(d / '最终测试点.md'), 40000)}",
                             f"## 其他需求的最终测试点、相关资料、历史缺陷（检索）\n\n{retrieved_context(ws, change[:3000], budget=25000, exclude=d)}",
                             f"## 已有的自动化用例\n\n{test_names(ws)}", f"## 现在的知识库\n\n{wiki}"])
@@ -437,17 +587,30 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
         return PART.join([f"## 最终测试点\n\n{clip(read(d / '最终测试点.md'), 40000)}",
                             "## 测试点引用的配置表（现在的数值）\n\n" + ("\n".join(tables) or "（测试点里没写表名：用 cfg_find 找）"),
                             f"## 现有的用例代码和不变量\n\n{file_section(ws, pyfiles, 50000, 15000)}"])
+    if step == "api-doc":
+        roots = source_roots(ws)
+        hints = []
+        for q in ("/debug", "debug", "/api/", "router", "app.get(", "app.post(", "route(", "handlers", "export async function", "@Get", "@Post"):
+            r = source_grep(roots, q, max_hits=25)
+            if not r.startswith("代码里没找到"):
+                hints.append(f"### 搜“{q}”\n{r}")
+        # 上一版 AI 补充（接口补充_AI.md）不放进来：重新补全要按代码重新查，不能照抄上一版的结论（以前照抄过“脚本不在仓库里”）
+        return PART.join([f"## 现有的接口文档（项目自己的，不含上一版 AI 补充）\n\n{api_section(ws, v['target'], '接口 调试 造数据', 60000, skip=('接口补充_AI.md',))}",
+                          "## 框架先在代码里搜了几种常见写法（只是线索，用 source_grep / source_read 自己再查）\n\n" +
+                          (clip("\n\n".join(hints), 20000) if hints else "（没搜到，自己换关键词查）")])
     if step in ("tests-plan", "tests-write"):
-        api = file_section(ws, ws.api_files(v["target"]), 50000)
         tdir = ws.root / v["tests_dir"]
+        plan = read(ws.auto / "用例清单.md") if (ws.auto / "用例清单.md").exists() else ""
         if step == "tests-plan":
             final = ""
             if v.get("req_dir") and (ws.root / v["req_dir"] / "最终测试点.md").exists():
                 final = f"## 最终测试点\n\n{clip(read(ws.root / v['req_dir'] / '最终测试点.md'), 40000)}" + PART
+            api = api_section(ws, v["target"], final or "接口")
             wiki, _ = wiki_context(ws, final or "接口", mods)
             return final + PART.join([f"## 接口文档\n\n{api}", f"## 已有的用例\n\n{test_names(ws)}",
                                       f"## 和其他模块共用的数值\n\n{coupling_text(ws, [m for m in ws.modules()])}", f"## 知识库\n\n{wiki}"])
         existing = sorted(tdir.glob("test_*.py")) if tdir.exists() else []
+        api = api_section(ws, v["target"], plan or "接口")
         return PART.join([f"## 确认后的用例清单\n\n{clip(read(ws.auto / '用例清单.md'), 40000) if (ws.auto / '用例清单.md').exists() else '（没有 autotest/用例清单.md：先做 tests-plan）'}",
                             f"## 接口文档\n\n{api}", f"## autotest/conftest.py（框架提供的夹具）\n\n{clip(read(ws.auto / 'conftest.py'), 8000) if (ws.auto / 'conftest.py').exists() else '（没有）'}",
                             f"## 现有的用例和不变量\n\n{file_section(ws, existing + [ws.auto / 'invariants.py'], 40000, 12000)}"])
@@ -489,10 +652,18 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
     if step == "testpoints":
         if not parse_points(written[0]):
             probs.append("没解析出测试点表格：表头要照模板（编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证），每行一条")
+    elif step == "clarify":
+        probs += clarify.problems(read(written[0]))
     elif step in ("wiki-build", "wiki-update", "wiki-merge", "feedback"):
         now, _ = wiki_check(ws)
-        probs += [f"知识库格式检查：{p}" for p in now if p not in before.get("wiki", [])]
+        # wiki/log.md 是框架在检查通过以后才写的：这里不算它（以前新工作区第一次整理会为它白白返工两轮）
+        probs += [f"知识库格式检查：{p}" for p in now if p not in before.get("wiki", []) and "wiki/log.md" not in p]
         old = before.get("links", {})
+        for rel, old in (before.get("rows") or {}).items():
+            gone = [k for k in old if k not in shared_rows(ws).get(rel, set())]
+            if len(gone) >= 3:
+                probs.append(f"wiki/{rel} 比原来少了 {len(gone)} 行（例如：{'、'.join(gone[:3])}）。这张表是各批共用的：只能追加、修改，"
+                             "不要删别的模块写的行；确实要删（重复、过时）的在“给人看的说明”里写清为什么，并把其余的行原样保留")
         for r in link_page_rows(ws):  # 关联的结论只有人能下：AI 新写或改动的行只能是“待确认”
             k = (r["from"], r["col"], r["to"])
             if r["verdict"] in ("确认", "否决") and old.get(k) != r["verdict"]:
@@ -515,6 +686,15 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
     elif step == "tests-plan":
         if not (ws.auto / "用例清单.md").exists():
             probs.append("没写 autotest/用例清单.md")
+        elif v.get("req_dir") and (ws.root / v["req_dir"] / "最终测试点.md").exists():
+            # 每条定稿测试点都要有着落：有用例，或者写明为什么不做接口用例（以前漏了 7 条，连清单里都没出现）
+            plan = read(ws.auto / "用例清单.md")
+            nos = [p["no"].strip() for p in parse_points(ws.root / v["req_dir"] / "最终测试点.md") if p.get("no")]
+            rid = v["req"]
+            missing = [f"{rid}-{n}" for n in nos if not re.search(rf"{re.escape(rid)}-{re.escape(n)}(?!\d)", plan)]
+            if missing:
+                probs.append(f"这些定稿测试点在用例清单里没出现：{'、'.join(missing[:20])}。"
+                             "每条要么有对应的用例（写上编号），要么写进清单里“## 不做接口用例的测试点”一节，说明原因（手工测、要改配置、看埋点后台……）")
     if step in ("cfg-check", "tests-write"):
         for p in written:
             if p.suffix == ".py":
@@ -522,6 +702,11 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
                     py_compile.compile(str(p), doraise=True, cfile=str(ws.root / ".qa" / "pyc_check.pyc"))
                 except py_compile.PyCompileError as e:
                     probs.append(f"{ws.rel(p)} 有语法错误：{str(e.msg)[-600:]}")
+        if step == "tests-write":
+            p2, notes = check_test_files(ws, written)
+            probs += p2
+            for n in notes:
+                out("  提醒：" + n)
         if step == "tests-write" and not probs:
             r = run([sys.executable, "-m", "pytest", v["tests_dir"].split("/", 1)[1], "--collect-only", "-q", "-p", "no:cacheprovider"],
                     cwd=ws.auto, env=sub_env({"PYTHONDONTWRITEBYTECODE": "1", "QA_TARGET_URL": "http://127.0.0.1:9"}), timeout=300)
@@ -529,6 +714,17 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
                 probs.append("pytest 收集用例失败（导入错误、夹具名不对等）：\n" + (r.stdout + r.stderr).strip()[-3000:])
         (ws.root / ".qa" / "pyc_check.pyc").unlink(missing_ok=True)
     return probs
+
+
+def shared_rows(ws: Ws) -> dict[str, set[str]]:
+    """几张共用表现在各有哪些行（按第一格认）：整理知识库前后对比，防止整份覆盖时把别人写的行弄丢。"""
+    from .common import md_tables  # noqa: E402
+    res = {}
+    for rel in ("模块清单.md", "耦合关系.md", "过时资料.md", "配置关联.md"):
+        p = ws.wiki / rel
+        if p.exists():
+            res[rel] = {r[0].strip()[:40] for t in md_tables(read(p)) for r in t[1:] if r and r[0].strip()}
+    return res
 
 
 def output_rules(allow: list[str], deny: list[str]) -> str:
@@ -540,11 +736,13 @@ def output_rules(allow: list[str], deny: list[str]) -> str:
 
 
 def build_prompt(ws: Ws, step: str, v: dict, tools_ok: bool, limit: int = 0) -> tuple[str, str]:
-    """limit：这个模型提示词最多多少字（模型清单的 max_input_chars，本地小模型用）。超过时只压资料，任务说明、需求、输出要求不动。"""
-    if step == "testpoints":
-        system, user, skipped = build_testpoints_prompt(ws, v["req"], limit=max(0, limit - 400))
+    """limit：这个模型提示词最多多少字（模型清单的 max_input_chars，本地小模型用）。超过时按优先级舍资料（排在后面的先舍），
+    任务说明、需求、输出要求不动；这些本身就装不下时停下来报错，不悄悄截断。"""
+    if step in ("testpoints", "clarify"):
+        system, user, skipped = build_req_prompt(ws, v["req"], step, limit=max(0, limit - 400), tools_ok=tools_ok)
         if skipped:
-            out(f"（知识库太大，没放进去：{'、'.join(skipped[:5])}）")
+            out(f"（知识库放不下的页 {len(skipped)} 个，提示词里列了目录" + ("、模型可以自己读" if tools_ok else "") +
+                f"：{'、'.join(skipped[:5])}{'…' if len(skipped) > 5 else ''}）")
     elif step == "triage":
         system, user = build_triage_prompt(ws, v["run"])
     else:
@@ -559,9 +757,11 @@ def build_prompt(ws: Ws, step: str, v: dict, tools_ok: bool, limit: int = 0) -> 
             raw = sum(len(p) for p in parts)
             parts = fit_parts(parts, limit - fixed)
             if sum(len(p) for p in parts) < raw:
-                out(f"  资料 {raw} 字，这个模型装不下（max_input_chars {limit}），按部分压短到 {sum(len(p) for p in parts)} 字。")
+                out(f"  资料 {raw} 字，这个模型装不下（max_input_chars {limit}），排在后面的资料舍掉或压短到 {sum(len(p) for p in parts)} 字（提示词里注明了舍掉什么）。")
         vals["context"] = "\n\n".join(parts)
         user = render(ws.prompt_text(f"api/{step}.md"), vals).strip() + rules
+    if v.get("more"):
+        user += f"\n\n## 接着写\n\n上一轮说还没写：{v['more']}。这次接着写这些（已经写好的文件不要再输出）；还写不完的，照样在说明里写“还没写：…”。"
     system += f"\n\n（任务代号：{step}）"
     if tools_ok:
         system += ("\n\n资料不够时可以调用工具自己查（检索文档、找表查表、查历史缺陷、读工作区文件），查清楚再写；不要凭印象写数值和规则。"
@@ -571,11 +771,21 @@ def build_prompt(ws: Ws, step: str, v: dict, tools_ok: bool, limit: int = 0) -> 
 
 # ───────────────────────── 调模型（重试、换模型、检查不过让模型改） ─────────────────────────
 
+EMPTY_HINTS = ("（没有结果）", "没找到", "没有这个", "代码里没找到", "这个查询前面已经查过", "不给读", "只能读", "（资料索引里没找到")
+
+
 def call_models(ws: Ws, step: str, models: list[tuple[str, dict]], system: str, user: str, extra: dict,
-                hide: str | None = None, deadline: float | None = None) -> tuple[str, qa_models.Result]:
+                hide: str | None = None, deadline: float | None = None, log: list | None = None) -> tuple[str, qa_models.Result]:
     g = {**gen_cfg(ws), **{k: v for k, v in model_limits(models, gen_cfg(ws)).items() if k != "max_input_chars"}}
     tools = tool_list(ws)
-    runner = tool_runner(ws, int(g["tool_chars"]), hide)
+    base = tool_runner(ws, int(g["tool_chars"]), hide)
+
+    def runner(name: str, a: dict) -> str:  # 每次查了什么、查到没有都记下来：经常查空说明缺资料或缺工具
+        res = base(name, a)
+        if log is not None:
+            first = next((x for x in res.strip().splitlines() if x.strip()), "")
+            log.append({"name": name, "args": a, "chars": len(res), "empty": any(h in first[:80] for h in EMPTY_HINTS), "first": first[:150]})
+        return res
     last = (models[0][0], qa_models.Result(ok=False, error="没调用"))
     for i, (label, m) in enumerate(models):
         for attempt in range(int(g["retries"]) + 1):
@@ -598,9 +808,19 @@ def write_single(ws: Ws, step: str, v: dict, label: str, r: qa_models.Result) ->
     body = strip_fence(r.text).strip() + "\n"
     if step == "testpoints":
         p = ws.root / v["req_dir"] / "测试点.md"
-        write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)} -->\n\n" + body)
-        ws.req_meta(v["req"])["model"] = label
+        body, n = normalize_point_ids(body)
+        if n:
+            out(f"  测试点编号统一成了 TP-01～TP-{n:02d}（模型写的是别的格式）")
+        meta = ws.req_meta(v["req"])
+        note = "" if not meta.get("no_clarify") else "\n> 注意：这个需求没做需求澄清（--no-clarify），需求里没写清的地方以“需要和策划确认的问题”为准。\n"
+        write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)} -->\n" + note + "\n" + body)
+        meta["model"] = label
         ws.save()
+    elif step == "clarify":
+        p = clarify.path_of(ws, v["req"])
+        rows, carried = clarify.save(ws, v["req"], body, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)}。“结论”列由人填 -->")
+        if carried:
+            out(f"  以前答过的 {carried} 个问题，结论已经带回来了")
     elif step == "triage":
         p = ws.root / v["run_dir"] / "归因.md"
         write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)}。要人确认 -->\n\n" + body)
@@ -620,7 +840,15 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
         models = [(n, {**m, "no_tools": True}) for n, m in models]
     limit = model_limits(models, g)["max_input_chars"]
     system, user = build_prompt(ws, step, v, tools_ok, limit)
-    rec = ws.root / ".qa" / "gen" / f"{stamp()}-{step}"
+    rec = ws.root / ".qa" / "gen" / (f"{stamp()}-{step}" + (f"-{v['req']}" if v.get("req") else ""))
+    n = 2
+    while True:  # 同一秒里连着跑、几个需求同时跑：建文件夹建不成就加序号，别把别人的提示词盖掉
+        try:
+            rec.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            rec = rec.with_name(f"{rec.name.rsplit('-n', 1)[0]}-n{n}")
+            n += 1
     gi = ws.root / ".gitignore"
     if ".qa/gen/" not in (read(gi) if gi.exists() else ""):  # 每次的提示词和输出留着查问题，但很大，不进 git
         write(gi, (read(gi).rstrip("\n") + "\n" if gi.exists() else "") + ".qa/gen/\n")
@@ -631,28 +859,38 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
             f"\n提示词存在 {ws.rel(rec / '提示词.md')}")
         return True, [], []
     before = {"wiki": wiki_check(ws)[0] if step.startswith("wiki-") or step == "feedback" else [],
-              "links": {(r["from"], r["col"], r["to"]): r["verdict"] for r in link_page_rows(ws)}}
+              "links": {(r["from"], r["col"], r["to"]): r["verdict"] for r in link_page_rows(ws)},
+              "rows": shared_rows(ws) if step.startswith("wiki-") or step == "feedback" else {}}
     if step == "cfg-check":
         before["final_points"] = len(parse_points(ws.root / v["req_dir"] / "最终测试点.md"))
     extra = {"req": v.get("req")} if v.get("req") else ({"run": v["run_dir"]} if v.get("run_dir") else {})
     written: list[Path] = []
     probs: list[str] = []
     prompt = user
-    hide = Path(v["req_dir"]).name if step == "testpoints" else None  # 出测试点时不给看这个需求以前的测试点和审核结果
+    # 出测试点、列待确认问题时不给看这个需求以前的测试点和审核结果（免得照抄；重新生成、bench 对比、稳定性测试时尤其要紧）
+    hide = Path(v["req_dir"]).name if step in ("testpoints", "clarify") else None
+    tool_log: list[dict] = []
     deadline = time.monotonic() + float(g["step_timeout"])  # 一步的总时限：查资料、返工、重试都算在里面
     for rnd in range(int(g["repair_rounds"]) + 1):
         if rnd and time.monotonic() >= deadline:
             out(f"  这一步已经用了 {int(float(g['step_timeout']))} 秒（gen.step_timeout），不再返工，剩下的问题留给人看。")
             break
-        label, r = call_models(ws, step, models, system, prompt, {**extra, "round": rnd + 1}, hide, deadline)
+        before_n = len(tool_log)
+        v.pop("_truncated", None)  # 只看最后一轮有没有被截断
+        label, r = call_models(ws, step, models, system, prompt, {**extra, "round": rnd + 1}, hide, deadline, tool_log)
         write(rec / f"输出_{rnd + 1}.md", r.text or f"（失败：{r.error}）")
         calls = r.extra.get("tool_calls") or []
+        empty = sum(1 for c in tool_log[before_n:] if c["empty"])
+        if tool_log:
+            write(rec / "查资料记录.md", tool_log_text(tool_log))
         out(f"{'调用' if rnd == 0 else '让模型修改，调用'} {label}：" + (usage_line(r) if r.ok else f"失败：{r.error[:300]}") +
-            (f"；查了 {len(calls)} 次资料（{'、'.join(sorted({c['name'] for c in calls}))}）" if calls else ""))
+            (f"；查了 {len(calls)} 次资料（{'、'.join(sorted({c['name'] for c in calls}))}）" + (f"，其中 {empty} 次没查到" if empty else "") if calls else ""))
         if not r.ok:
             return False, written, [f"模型调用失败：{r.error}"]
         if r.extra.get("truncated"):
-            out("  ⚠️ 输出被截断了：调大这个模型的 max_tokens，或把这一步拆小（比如 wiki-build --module 少几个模块）")
+            out("  ⚠️ 输出被截断了：调大这个模型的 max_tokens，或把这一步拆小（比如 wiki-build --module 少几个模块）" +
+                ("；写用例会自动分批接着写" if step == "tests-write" else ""))
+            v["_truncated"] = True
         if spec["mode"] == "single":
             written = [write_single(ws, step, v, label, r)]
             probs = check_step(ws, step, v, written, before)
@@ -663,6 +901,7 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
             if note:
                 write(rec / "给人看的说明.md", note + "\n")
                 out("模型的说明：" + clip(note, 1500).replace("\n", "\n  "))
+            v["_note"] = note
             if not blocks and spec.get("may_be_empty") and note and all(p.startswith("没找到文件块") for p in probs):
                 return True, written, []  # 模型判断没有要改的
             if blocks:
@@ -671,6 +910,13 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
                     write(p, body)
                     if p not in written:
                         written.append(p)
+                if any(rel.startswith("wiki/") for rel, _ in blocks):
+                    from .wiki import ensure_index  # noqa: E402
+                    added = ensure_index(ws)
+                    if added:
+                        out(f"  目录 wiki/index.md 漏了 {len(added)} 页，框架自己补上了：{'、'.join(added)}")
+                        if ws.wiki / "index.md" not in written:
+                            written.append(ws.wiki / "index.md")
                 probs += check_step(ws, step, v, [ws.root / rel for rel, _ in blocks], before)
             fix_text = r.text
         if not probs:
@@ -687,11 +933,72 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
     return False, written, probs
 
 
+def tool_log_text(log: list[dict]) -> str:
+    """查资料记录：模型每次调了什么工具、查什么、结果多长、查到没有。经常查空 = 资料里没有，或者缺这类工具。"""
+    rows = [f"| {i} | {c['name']} | {json.dumps(c['args'], ensure_ascii=False)[:160].replace('|', '/')} | {c['chars']} | "
+            f"{'没查到' if c['empty'] else '查到'} | {c['first'].replace('|', '/')} |" for i, c in enumerate(log, 1)]
+    empty = sum(1 for c in log if c["empty"])
+    by = {}
+    for c in log:
+        by[c["name"]] = by.get(c["name"], 0) + 1
+    return (f"# 查资料记录\n\n共 {len(log)} 次，没查到 {empty} 次；按工具：{'、'.join(f'{k} {n} 次' for k, n in by.items())}\n\n"
+            "| # | 工具 | 查什么 | 结果字数 | 查到没有 | 结果第一行 |\n|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
+
+
+TP_ID = re.compile(r"TP-\d+")
+
+
+def normalize_point_ids(body: str) -> tuple[str, int]:
+    """测试点编号统一成 TP-01、TP-02……（模型偶尔写成 A01、1、T1）；正文里引用到的旧编号一起换掉。返回 (新正文, 改了几个)。"""
+    from .common import md_tables  # noqa: E402
+    for table in md_tables(body):
+        head = table[0]
+        if not any("测试点" in h for h in head) or not any("编号" in h for h in head):
+            continue
+        i = next(i for i, h in enumerate(head) if "编号" in h)
+        ids = [r[i].strip() for r in table[1:] if i < len(r) and r[i].strip()]
+        if not ids or all(TP_ID.fullmatch(x) for x in ids) or len(set(ids)) != len(ids):
+            return body, 0
+        mapping = {old: f"TP-{n:02d}" for n, old in enumerate(ids, 1)}
+        lettered = all(re.search(r"[A-Za-z]", x) for x in ids)  # 纯数字编号（1、2…）不去替换正文，免得把“10 斤”换掉
+        pat = re.compile(r"(?<![A-Za-z0-9-])(" + "|".join(re.escape(x) for x in sorted(mapping, key=len, reverse=True)) + r")(?![A-Za-z0-9])")
+        lines = []
+        for line in body.splitlines():
+            cells = line.split("|")
+            if line.strip().startswith("|") and len(cells) > i + 1 and cells[i + 1].strip() in mapping:  # 表格里这一行的编号格
+                cells[i + 1] = f" {mapping[cells[i + 1].strip()]} "
+                rest = "|".join(cells[i + 2:])
+                line = "|".join(cells[:i + 2]) + "|" + (pat.sub(lambda m: mapping[m.group(1)], rest) if lettered else rest)
+            elif lettered and not line.strip().startswith("|"):
+                line = pat.sub(lambda m: mapping[m.group(1)], line)
+            lines.append(line)
+        return "\n".join(lines) + ("\n" if body.endswith("\n") else ""), len(mapping)
+    return body, 0
+
+
 # ───────────────────────── 每一步做完以后 ─────────────────────────
 
 def after_step(ws: Ws, step: str, v: dict, ok: bool, written: list[Path], args) -> None:
     rels = [ws.rel(p) for p in written]
-    if step == "testpoints" and written:
+    if step == "clarify" and written:
+        rows = clarify.load(ws, v["req"])
+        if not rows:
+            out(f"AI 认为需求 {v['req']} 没有需要确认的问题（理由见 {rels[0]}）。可以出测试点：{qa_cmd()} gen testpoints {v['req']}")
+        else:
+            st = clarify.state(ws, v["req"])
+            nb = sum(1 for c in rows if clarify.blocking(c))
+            kinds = {}
+            for c in rows:
+                kinds[c["type"]] = kinds.get(c["type"], 0) + 1
+            out(f"列了 {len(rows)} 个待确认问题（{'、'.join(f'{k} {n}' for k, n in kinds.items())}；阻塞 {nb} 个）：{rels[0]}")
+            for c in rows[:20]:
+                out(f"  {c['no']}【{c['type']}{'·阻塞' if clarify.blocking(c) else ''}】{c['q'][:80]}" + (f" → 已答：{c['answer'][:30]}" if clarify.answered(c) else ""))
+            if st["state"] == "done":
+                out(f"阻塞问题都答过了，可以出测试点：{qa_cmd()} gen testpoints {v['req']}")
+            else:
+                out(f"下一步：人在“结论”列填答案（写选项字母或自己的话），阻塞的答完再 {qa_cmd()} gen testpoints {v['req']}")
+        run_hook(ws, "after_clarify_ready", {"QA_REQ": v["req"], "QA_CLARIFY": str(written[0])})
+    elif step == "testpoints" and written:
         pts = parse_points(written[0])
         out(f"已生成 {rels[0]}（{len(pts)} 条）。")
         for g in coupling_gaps(ws, v["req"], pts):
@@ -728,6 +1035,8 @@ def after_step(ws: Ws, step: str, v: dict, ok: bool, written: list[Path], args) 
         run_hook(ws, "after_review_ready", {"QA_REQ": v["req"], "QA_REVIEW": str(cdir / "审核.md")})
     elif step == "cfg-check" and written:
         out(f"改了：{'、'.join(rels)}。人确认后运行 {qa_cmd()} req cfg-checked {v['req']}")
+    elif step == "api-doc" and written:
+        out(f"写了：{'、'.join(rels)}。请人核对（尤其是调试接口、造数据的办法），之后设计、写用例时会一起放进提示词。")
     elif step == "tests-plan" and written:
         fac = ws.auto / "组合因素.md"
         if fac.exists() and fac in written:
@@ -740,12 +1049,102 @@ def after_step(ws: Ws, step: str, v: dict, ok: bool, written: list[Path], args) 
         out(f"写了：{'、'.join(rels)}。请人看断言，然后 {qa_cmd()} autotest run{v.get('target_opt', '')}（服务没在跑加 --start）")
 
 
+def wiki_build_rest(ws: Ws, args) -> int:
+    """模块清单里还没整理的模块，按清单顺序每批 --batch 个整理完。一批失败不停：记下来接着做下一批，最后汇总。"""
+    cat = module_catalog(ws)
+    if not any(m["listed"] for m in cat):
+        out(f"还没有模块清单：先 {qa_cmd()} gen wiki-build（建清单），人审过再整理全部模块。")
+        return 1
+    batch = max(1, int(getattr(args, "batch", 3) or 3))
+    tried: set[str] = set()
+    failed: list[str] = []
+    rounds, total = 0, len([m for m in cat if m["listed"] and m["name"] not in set(ws.modules())])
+    while True:
+        built = set(ws.modules())
+        todo = [m["name"] for m in module_catalog(ws) if m["listed"] and m["name"] not in built and m["name"] not in tried]
+        if not todo:
+            break
+        rounds += 1
+        part = todo[:batch]
+        tried.update(part)
+        out(f"\n===== 第 {rounds} 批（还剩 {len(todo)} 个没整理，共 {total} 个）：{'、'.join(part)} =====")
+        args.module = ",".join(part)
+        code = run_one(ws, "wiki-build", args)
+        miss = [m for m in part if m not in set(ws.modules())]
+        if code or miss:
+            failed += miss or part
+    left = [m["name"] for m in module_catalog(ws) if m["listed"] and m["name"] not in set(ws.modules())]
+    if rounds and not getattr(args, "no_xref", False):
+        # 每批只看得到当时已有的页：第一批写耦合、风险时别的模块还没整理。全部写完再从头核一遍共用表
+        out("\n===== 交叉补全：全部模块页写完了，从头核一遍耦合关系、风险清单、配置关联、过时资料 =====")
+        args.module, args.xref = None, True
+        run_one(ws, "wiki-build", args)
+        args.xref = False
+    out(f"\n全部整理完：跑了 {rounds} 批。" + (f"⚠️ 还没有页的模块：{'、'.join(left)}（看上面每批的问题；模块名带斜杠的要先在清单里改名）" if left else "清单里的模块都有页了。") +
+        f"知识库改动没有提交：人审后 {qa_cmd()} wiki check、{qa_cmd()} wiki commit -m \"整理全部模块页\"")
+    return 1 if left else 0
+
+
 def cmd_gen(args) -> int:
     ws = ws_from_args(args)
     step = args.what
     if step not in STEPS:
         out("没有这一步。可选：" + "、".join(STEPS))
         return 1
+    if step == "wiki-build" and getattr(args, "rest", False) and not getattr(args, "dry_run", False):
+        return wiki_build_rest(ws, args)
+    reqs = [x.strip() for x in (getattr(args, "req", None) or "").replace("，", ",").split(",") if x.strip()]
+    if len(reqs) > 1 or getattr(args, "parallel", 0):
+        return run_parallel(ws, step, reqs, args)
+    return run_one(ws, step, args)
+
+
+PARALLEL_STEPS = ("clarify", "testpoints", "req-change", "cfg-check")
+
+
+def run_parallel(ws: Ws, step: str, reqs: list[str], args) -> int:
+    """几个需求同时跑同一步：每个需求一个子进程，最多同时 --parallel 个。只给只写自己需求文件夹的步骤用；
+    改共用文件的步骤（整理知识库、并进知识库、写用例……）要排队，不能并行。每个需求的输出存一个日志。"""
+    import subprocess  # noqa: E402
+    if step not in PARALLEL_STEPS:
+        out(f"{step} 会改共用的文件（知识库、用例目录），不能几个需求同时跑。能并行的：{'、'.join(PARALLEL_STEPS)}")
+        return 1
+    if not reqs:
+        out(f"要写需求编号，逗号分隔：{qa_cmd()} gen {step} R001,R002,R003 --parallel 3")
+        return 1
+    n = max(1, int(getattr(args, "parallel", 0) or len(reqs)))
+    logs = ws.root / ".qa" / "gen" / f"{stamp()}-并行-{step}"
+    logs.mkdir(parents=True, exist_ok=True)
+    flags = []
+    for name in ("model",):
+        if getattr(args, name, None):
+            flags += [f"--{name}", str(getattr(args, name))]
+    for name in ("review", "no_clarify", "force", "no_tools"):
+        if getattr(args, name, False):
+            flags.append("--" + name.replace("_", "-"))
+    out(f"{len(reqs)} 个需求同时跑 {STEPS[step]['title']}（最多同时 {n} 个）：{'、'.join(reqs)}；每个的输出在 {ws.rel(logs)}")
+    t0, procs, pending, results = time.monotonic(), {}, list(reqs), {}
+    while pending or procs:
+        while pending and len(procs) < n:
+            rid = pending.pop(0)
+            f = (logs / f"{rid}.log").open("w", encoding="utf-8")
+            procs[rid] = (subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent.parent / "qa.py"), "--ws", str(ws.root),
+                                            "gen", step, rid, *flags], stdout=f, stderr=subprocess.STDOUT, env=sub_env()), f, time.monotonic())
+        for rid, (p, f, st) in list(procs.items()):
+            if p.poll() is not None:
+                f.close()
+                results[rid] = (p.returncode, round(time.monotonic() - st))
+                del procs[rid]
+                last = [x for x in read(logs / f"{rid}.log").splitlines() if x.strip()][-1:] or [""]
+                out(f"  {rid}：{'完成' if p.returncode == 0 else '没成功（退出码 ' + str(p.returncode) + '）'}，{results[rid][1]} 秒；{last[0][:150]}")
+        time.sleep(0.5)
+    bad = [r for r, (c, _) in results.items() if c != 0]
+    out(f"全部跑完：{len(reqs)} 个需求，用时 {round(time.monotonic() - t0)} 秒（一个一个跑要 {sum(s for _, s in results.values())} 秒）" +
+        (f"；没成功的：{'、'.join(bad)}，看各自的日志" if bad else ""))
+    return 1 if bad else 0
+
+
+def run_one(ws: Ws, step: str, args) -> int:
     try:
         v = prompt_values(ws, step, args)
     except StepSkip as e:
@@ -754,6 +1153,25 @@ def cmd_gen(args) -> int:
     models = pick_models(ws, getattr(args, "model", None), step)
     out(f"直接调模型：{STEPS[step]['title']}" + (f"（{v['req']}）" if v.get("req") else "") + f"，模型 {'、'.join(n for n, _ in models)}……")
     ok, written, probs = run_step(ws, step, v, models, args)
+    more = 0
+    # 写文件的步骤输出被截断时，最后一个没写完的文件会被丢掉：自动让模型接着写（写用例还认模型自己说的“还没写：…”）
+    while STEPS[step]["mode"] == "files" and (ok or v.get("_truncated")) and more < 4 and not getattr(args, "dry_run", False):
+        # 模型常给它加粗、加标题（“**还没写**：…”“### 还没写：…”），记号要容忍
+        m = re.search(r"还没写[*_`\s]*[：:][*_`\s]*(.+)", v.get("_note") or "") if step == "tests-write" else None
+        left = m.group(1).strip() if m and m.group(1).strip() and not re.match(r"^[（(]?(无|没有)", m.group(1).strip()) else ""
+        cut = v.pop("_truncated", False)
+        if not left and not cut:
+            break
+        # 输出被截断时模型来不及写“还没写：”那行：只要截断了就接着写，免得用例悄悄变少
+        more += 1
+        reason = f"上一批说还没写：{left[:120]}" if left else "上一批输出被截断了，后面的没写完"
+        out(f"  {'用例多，' if step == 'tests-write' else ''}分批写：第 {more + 1} 批（{reason}）")
+        v["more"] = left or ("上一轮输出被截断了：用例清单里还没有对应用例的条目、没输出完整的文件，接着写（已经完整写好的文件不要重复输出）"
+                             if step == "tests-write" else
+                             "上一轮输出被截断了：最后那个没输出完整的文件、还没输出的文件接着输出（已经完整写进去的不要重复输出）")
+        v["_note"] = ""
+        ok, w2, probs = run_step(ws, step, v, models, args)
+        written += [p for p in w2 if p not in written]
     if getattr(args, "dry_run", False):
         return 0
     after_step(ws, step, v, ok, written, args)

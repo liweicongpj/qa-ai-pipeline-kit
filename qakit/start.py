@@ -87,7 +87,7 @@ def cmd_init(args) -> int:
     access = getattr(args, "access", None) or "interface"
     cfg = {"project": name, "framework": str(KIT), "language": "中文", "access": access, "source_paths": [],
            "risk_categories": DEFAULT_RISKS, "targets": {"default": target}, "stage_models": {}, "models": {},
-           "context_chars": 150000, "hooks": {}}
+           "context_chars": 80000, "hooks": {}}
     write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
     ws = Ws(root)
     rules = render(read(KIT / "templates" / "workspace_AGENTS.md"), ws.values())
@@ -160,7 +160,8 @@ def cmd_target(args) -> int:
                 "写成不带斜杠的 health（框架会补上 /），或在 PowerShell 里运行。")
             return 1
         args.health = "/" + args.health.lstrip("/")
-    for key, val in (("base_url", args.url), ("start_cmd", args.start), ("start_cwd", args.cwd), ("health_path", args.health)):
+    for key, val in (("base_url", args.url), ("start_cmd", args.start), ("start_cwd", args.cwd), ("health_path", args.health),
+                     ("run_os", getattr(args, "run_os", None))):
         if val is not None:
             t[key] = val
     ws.cfg["targets"][name] = t

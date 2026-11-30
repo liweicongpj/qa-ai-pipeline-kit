@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 from pathlib import Path
 
 import qa_models
 
-from .common import QaError, bigrams, fit_parts, money, now_iso, out, pct, qa_cmd, read, render, stamp, strip_fence, write
+from .common import QaError, bigrams, money, now_iso, out, pct, qa_cmd, read, render, stamp, strip_fence, write
 from .workspace import Ws, find_ws, git_commit, ws_from_args
 from .corpus import retrieved_context
 from .wiki import COUPLING, coupled_for, suggest_modules
@@ -17,47 +18,87 @@ from .reqs import make_review, parse_review, review_problems, review_stats
 from .prompts import req_values, triage_note
 
 
-def wiki_context(ws: Ws, query: str, modules: list[str], budget: int | None = None) -> tuple[str, list[str]]:
-    """按预算挑知识页：目录、风险清单、标注模块的页优先，其余按和需求的相关度排。"""
-    budget = budget or int(ws.cfg.get("context_chars") or 150000)
-    pages = ws.wiki_pages()
-    if not pages:  # 新项目第一个需求就来了：先靠检索出测试点，提示缺知识库
-        return ("（知识库还是空的：这次只能靠下面检索到的原始资料出测试点。原始资料可能过时、互相矛盾，拿不准的都列进“需要和策划确认的问题”。"
-                "之后要把涉及的模块整理进知识库：prompt wiki-build --module 模块名）"), []
-    q = bigrams(query)
+EMPTY_WIKI = ("（知识库还是空的：这次只能靠下面检索到的原始资料。原始资料可能过时、互相矛盾，拿不准的都列成要确认的问题。"
+              "之后要把涉及的模块整理进知识库：gen wiki-build --module 模块名）")
 
-    # 和需求模块共用数值的其他模块（耦合关系表里查到的）也优先放进来
-    modules = list(modules) + [o for r in coupled_for(ws, modules) for o in r["others"]]
+
+SHARED_PAGES = ("模块清单.md", COUPLING, "过时资料.md", "配置关联.md")
+
+
+def wiki_parts(ws: Ws, query: str, modules: list[str], shared: bool = False) -> list[tuple[str, str, bool]]:
+    """按优先级排好的知识页：(相对 wiki/ 的路径, 内容, 是否必放)。
+    必放 = 目录、风险清单、耦合关系表、需求标的模块页：这些放不下就宁可停下来，不裁。
+    其次是耦合关系表里和需求模块共用数值的模块页，再其次按和需求字面的相似度排，放得下才放（放不下的列目录）。
+    shared：整理知识库的步骤（要改共用表）——模块清单、耦合关系、过时资料、配置关联、风险清单也一定放：
+    这些表模型改的时候要输出整份文件，没看到现有内容就会把前面几批写的行盖掉。"""
+    pages = ws.wiki_pages()
+    q = bigrams(query)
+    others = [o for r in coupled_for(ws, modules) for o in r["others"]]
 
     def rank(p: Path):
         rel = p.relative_to(ws.wiki).as_posix()
         if rel == "index.md":
             return (0, 0)
-        if rel.startswith("risks/") or rel == COUPLING:
+        if rel.startswith("risks/") or rel == COUPLING or (shared and rel in SHARED_PAGES):
             return (1, 0)
-        if any(m and m in p.stem for m in modules):
+        if any(m and (m == p.stem or m in p.stem) for m in modules):
             return (2, 0)
+        if any(m and m in p.stem for m in others):  # 耦合模块：排在前面，但实在放不下可以舍（列目录）
+            return (3, 0)
         if rel == "log.md":
             return (9, 0)
-        return (3, -len(q & bigrams(read(p))))
+        return (4, -len(q & bigrams(read(p))))
 
-    parts, used, skipped = [], 0, []
+    res = []
     for p in sorted(pages, key=rank):
         rel = p.relative_to(ws.wiki).as_posix()
-        text = read(p)
         if rel == "log.md":
             continue
-        if used + len(text) > budget:
-            skipped.append(rel)
+        res.append((rel, read(p), rank(p)[0] <= 2))
+    return res
+
+
+def outline(text: str, most: int = 10) -> str:
+    """一页的小节标题，列在“没放进来的页”后面，让模型知道这页讲什么、要不要去读。"""
+    heads = [re.sub(r"^#+\s*", "", x).strip() for x in text.splitlines() if re.match(r"^#{2,3}\s", x)]
+    return "、".join(heads[:most]) + ("…" if len(heads) > most else "") if heads else "（没有小节标题）"
+
+
+def assemble_wiki(parts: list[tuple[str, str, bool]], budget: int, tools_ok: bool = True) -> tuple[str, list[str]]:
+    """必放的页整页放；其余按顺序放到 budget 为止。放不下的页列成目录（页名 + 小节标题），能查资料的模型可以自己去读。"""
+    if not parts:
+        return EMPTY_WIKI, []
+    out_, used, skipped = [], 0, []
+    for rel, text, must in parts:
+        if not must and used + len(text) > budget:
+            skipped.append((rel, text))
             continue
-        parts.append(f"===== wiki/{rel} =====\n{text.strip()}\n")
+        out_.append(f"===== wiki/{rel} =====\n{text.strip()}\n")
         used += len(text)
-    return "\n".join(parts), skipped
+    if skipped:
+        how = "需要时用 read_file 读（路径照写）" if tools_ok else "这个模型不能自己读文件，这些页的内容看不到；涉及到的地方写进要确认的问题"
+        out_.append(f"===== 放不下、没放进来的知识页（{len(skipped)} 页，{how}） =====\n" +
+                    "\n".join(f"- wiki/{rel}：{outline(text)}" for rel, text in skipped) + "\n")
+    return "\n".join(out_), [rel for rel, _ in skipped]
 
 
-def build_testpoints_prompt(ws: Ws, rid: str, limit: int = 0) -> tuple[str, str, list[str]]:
-    """limit：提示词最多多少字（本地小模型用）。超过时只压知识库和检索结果，需求原文、耦合表、输出要求不动。"""
+def wiki_context(ws: Ws, query: str, modules: list[str], budget: int | None = None, tools_ok: bool = True,
+                 shared: bool = False) -> tuple[str, list[str]]:
+    """按预算挑知识页：目录、风险清单、耦合表、标注模块的页一定放；耦合模块的页优先，其余按和需求的相关度排，放不下的列目录。
+    shared=True（整理知识库的步骤）：几张共用表也一定放。"""
+    budget = budget if budget is not None else int(ws.cfg.get("context_chars") or 80000)
+    return assemble_wiki(wiki_parts(ws, query, modules, shared), budget, tools_ok)
+
+
+def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0, tools_ok: bool = True) -> tuple[str, str, list[str]]:
+    """出测试点（testpoints）和列待确认问题（clarify）的提示词：需求原文 + 澄清结论 + 知识库 + 检索到的资料。
+    limit：这个模型提示词最多多少字（模型清单的 max_input_chars）。超过时按优先级舍：
+    检索结果整段舍、不相关的知识页整页舍（列目录）；需求原文、必放的知识页、耦合表、输出要求不动——
+    这些本身就装不下时停下来报错（换上下文更大的模型，或把需求拆小、少标几个模块），不悄悄截断。"""
+    from . import clarify  # noqa: E402
+    from .corpus import table_names, tables_in_text  # noqa: E402
     meta = ws.req_meta(ws.req_dir(rid).name.split("-")[0])
+    rid = ws.req_dir(rid).name.split("-")[0]
     req_text = read(ws.req_dir(rid) / "需求.md")
     if not meta.get("modules"):  # 直接调模型时没人回答“涉及哪些模块”：用框架推荐的，并告诉用户
         sug = [s[0] for s in suggest_modules(ws, req_text)[:3]]
@@ -66,27 +107,50 @@ def build_testpoints_prompt(ws: Ws, rid: str, limit: int = 0) -> tuple[str, str,
             out(f"需求没标模块，按框架推荐用：{'、'.join(sug)}（不对就 {qa_cmd()} req modules {rid} --set … 再重新生成）")
     v = {**ws.values(), **req_values(ws, rid)}
     d = ws.root / v["req_dir"]
-    missing = [m for m in meta.get("modules") or [] if m not in ws.modules()]
+    mods = meta.get("modules") or []
+    missing = [m for m in mods if m not in ws.modules()]
     if missing:
-        out(f"⚠️ 知识库里还没有这些模块的页：{'、'.join(missing)}，这部分只能靠检索，测试点会差一些。整理：{qa_cmd()} prompt wiki-build --module {','.join(missing)}")
-    wiki, skipped = wiki_context(ws, req_text, meta.get("modules") or [])
-    v.update({"requirement": req_text.strip(), "wiki": wiki, "template": ws.template("测试点模板.md").strip(),
-              "retrieved": retrieved_context(ws, req_text[:3000] + " " + v["modules"], exclude=d)})
+        out(f"⚠️ 知识库里还没有这些模块的页：{'、'.join(missing)}，这部分只能靠检索，结果会差一些。整理：{qa_cmd()} gen wiki-build --module {','.join(missing)}")
+    rows = coupled_for(ws, mods)
+    parts = wiki_parts(ws, req_text, mods)
+    page_text = "\n".join(text for rel, text, must in parts if must and rel.startswith("modules/"))
+    first = tables_in_text(table_names(ws), req_text + "\n" + page_text)  # 需求、需求模块的知识页里写到的表先放
+    extra = " ".join(dict.fromkeys([o for r in rows for o in r["others"]] + [r["value"] for r in rows]))
+    v.update({"requirement": req_text.strip(), "template": ws.template("测试点模板.md").strip(),
+              "clarified": clarify.conclusions(ws, rid), "answered": clarify.answered_text(ws, rid),
+              "clarify_file": f"{v['req_dir']}/{clarify.FILE}"})
+    tpl = ws.prompt_text(f"api/{step}.md")
     system = render(ws.prompt_text("api/system.md"), v).strip()
+    wiki_budget, ret_budget = int(ws.cfg.get("context_chars") or 80000), 40000
     if limit:
-        fixed = len(system) + len(render(ws.prompt_text("api/testpoints.md"), {**v, "wiki": "", "retrieved": ""}))
-        raw = len(v["wiki"]) + len(v["retrieved"])
-        v["wiki"], v["retrieved"] = fit_parts([v["wiki"], v["retrieved"]], limit - fixed)
-        if len(v["wiki"]) + len(v["retrieved"]) < raw:
-            out(f"  知识库和检索结果共 {raw} 字，这个模型装不下（max_input_chars），按比例压短到 {len(v['wiki']) + len(v['retrieved'])} 字。")
-    return system, render(ws.prompt_text("api/testpoints.md"), v).strip(), skipped
+        fixed = len(system) + len(render(tpl, {**v, "wiki": "", "retrieved": ""}))
+        must = sum(len(text) + 40 for _, text, m in parts if m)
+        if fixed + must > limit:
+            raise QaError(f"这个需求的核心资料（需求原文、澄清结论、输出要求 {fixed} 字 + 必放的知识页 {must} 字）超过了这个模型的上限 {limit} 字（max_input_chars）。"
+                          f"核心资料不能裁：换上下文更大的模型，或者把需求拆小、少标几个模块（req modules {rid} --set …）。")
+        room = limit - fixed - must
+        ret_budget = max(0, min(ret_budget, room // 2))
+    retrieved = retrieved_context(ws, req_text, budget=ret_budget, exclude=d, modules="、".join(mods), extra=extra,
+                                  tables_first=first, rows=not tools_ok) if ret_budget else "（这个模型装不下检索结果：需要时用工具查）"
+    if limit:
+        wiki_budget = max(0, limit - fixed - len(retrieved))
+    wiki, skipped = assemble_wiki(parts, wiki_budget, tools_ok)
+    if limit and skipped:
+        out(f"  这个模型装不下全部资料（max_input_chars {limit}）：检索结果给了 {len(retrieved)} 字，没放进去的知识页 {len(skipped)} 页（提示词里列了目录）。")
+    v.update({"wiki": wiki, "retrieved": retrieved})
+    return system, render(tpl, v).strip(), skipped
+
+
+def build_testpoints_prompt(ws: Ws, rid: str, limit: int = 0, tools_ok: bool = True) -> tuple[str, str, list[str]]:
+    return build_req_prompt(ws, rid, "testpoints", limit, tools_ok)
 
 
 def log_call(ws: Ws, stage: str, label: str, r: qa_models.Result, **extra) -> None:
+    from .workspace import file_lock  # noqa: E402
     p = ws.root / ".qa" / "calls.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
     rec = {"time": now_iso(), "stage": stage, "model": label, **r.to_dict(), **extra}
-    with p.open("a", encoding="utf-8") as f:
+    with file_lock(ws.root / ".qa" / "calls.lock"), p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
@@ -104,11 +168,18 @@ def build_triage_prompt(ws: Ws, lr: dict) -> tuple[str, str]:
     """失败归因的提示词：失败的用例、pytest 输出末尾、用例代码、接口文档、风险清单。"""
     run_dir = ws.root / lr["dir"]
     tests_src = []
-    for f in sorted({x.split("::")[0] for x in lr["failed"]}):
+    xf = lr.get("xfailed") or []
+    for f in sorted({x.split("::")[0] for x in lr["failed"] + [y["id"] for y in xf]}):
         cand = [p for p in ws.auto.rglob("*.py") if p.stem == f.split(".")[-1]]
         tests_src += [f"===== {ws.rel(p)} =====\n{read(p)[:20000]}" for p in cand[:1]]
     risks = ws.wiki / "risks" / "风险清单.md"
-    v = {**ws.values(), "failed": "\n".join(f"- {x}" for x in lr["failed"]),
+    failed = "\n".join(f"- {x}" for x in lr["failed"]) or "（没有）"
+    if xf:
+        failed += ("\n\n### 标了预期失败（xfail）的用例（用例自己声明现在是错的，pytest 不算失败；要判断是不是缺陷、该不该登记）\n\n" +
+                   "\n".join(f"- {y['id']}：{y['reason']}" for y in xf))
+    if lr.get("skipped"):
+        failed += f"\n\n（另外有 {lr['skipped']} 个用例跳过了，原因见 pytest 输出；跳过的部分没测到，覆盖不够的写进“需要人确认的地方”）"
+    v = {**ws.values(), "failed": failed,
          "pytest_output": read(run_dir / "pytest输出.txt")[-30000:] if (run_dir / "pytest输出.txt").exists() else "",
          "tests_src": "\n".join(tests_src), "risks": read(risks)[:20000] if risks.exists() else "（没有风险清单）", "note": triage_note(ws, lr),
          "api_doc": "\n".join(read(p)[:30000] for p in ws.api_files(lr.get("target")))}

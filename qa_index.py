@@ -1115,8 +1115,9 @@ def corpus_files(c: dict) -> list[Path]:
         return []
     out = []
     # os.walk 默认不进链接文件夹：共享盘、SVN 目录里有指回上层的链接（或 Windows 目录联接）时不会绕圈
+    skip = set(c.get("skip_dirs") or [])  # 不收的子文件夹（演练需求、作废需求）
     for d, subdirs, files in os.walk(root):
-        subdirs[:] = [s for s in subdirs if s not in SKIP_DIRS]
+        subdirs[:] = [s for s in subdirs if s not in SKIP_DIRS and s not in skip]
         for f in files:
             p = Path(d) / f
             if (p.suffix.lower() in exts and not f.startswith(("~$", ".")) and (not only or f in only)

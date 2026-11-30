@@ -8,7 +8,8 @@ import qa_index
 
 from .common import QaError, REJECT_REASONS, SEVERITIES, VERDICTS, fields, md_tables, next_id, now_iso, out, pct, qa_cmd, read, read_table, render, safe_name, section, sha256, stamp, write
 from .workspace import git_commit, run_hook, ws_from_args
-from .corpus import open_index
+from .corpus import drop_req_from_index, open_index, req_excluded
+from . import clarify
 from .wiki import CATALOG, coupling_gaps, mark_feedback, mark_merged, normalize_modules, print_module_suggestions
 
 from typing import TYPE_CHECKING
@@ -111,10 +112,12 @@ def refresh_req(ws: Ws, rid: str, src_arg: str | None) -> int:
     ws.save()
     git_commit(ws, f"需求 {d.name}：原文有改动（{st}）")
     out(f"已更新 {d / '需求.md'}，新旧对比在 {cdir / '需求改动.md'}。")
+    pre = (f"先重新澄清：{qa_cmd()} gen clarify {rid}（答过的问题保留，只问改出来的新问题），人答完阻塞问题后，"
+           if clarify.enabled(ws) and clarify.path_of(ws, rid).exists() else "")
     if finalized:
-        out(f"下一步：{qa_cmd()} prompt req-change {rid}：AI 出“要改的测试点”和“受影响要回归的原有功能”，再 review、accept。")
+        out(f"下一步：{pre}{qa_cmd()} gen req-change {rid}：AI 出“要改的测试点”和“受影响要回归的原有功能”，再 review、accept。")
     else:
-        out(f"测试点还没定稿：直接重新生成 {qa_cmd()} prompt testpoints {rid} --force（审核表也 review --force 重建）。")
+        out(f"测试点还没定稿：{pre}重新生成 {qa_cmd()} gen testpoints {rid} --force（审核表也 review --force 重建）。")
     return 0
 
 
@@ -210,6 +213,9 @@ def cmd_req(args) -> int:
         d = new_req(ws, args.title, Path(args.src) if args.src else None, mods + unknown)
         rid = d.name.split("-")[0]
         meta = ws.req_meta(rid)
+        if getattr(args, "practice", False):
+            meta["practice"] = True
+            out("  这是演练需求：不进资料索引、不能并进知识库，以后的需求检索不到它（真需求来了照常新建）。")
         meta["module_hints"] = [p for p, _ in hints]
         meta["unknown_modules"] = unknown
         renamed = [f"{a}→{n[0]}" for a in raw if (n := normalize_modules(ws, [a])[0]) and n[0] != a]
@@ -220,7 +226,30 @@ def cmd_req(args) -> int:
         if hints or not raw:
             print_module_suggestions(ws, rid)
         ws.save()
-        out(f"下一步：{qa_cmd()} prompt testpoints {rid}（让工作区里的 AI 生成），或 {qa_cmd()} gen testpoints {rid} --model <模型>（直接调模型接口）")
+        first = "clarify" if clarify.enabled(ws) else "testpoints"
+        out(f"下一步：{qa_cmd()} gen {first} {rid}（直接调模型接口），或 {qa_cmd()} prompt {first} {rid}（让工作区里的 AI 做）"
+            + ("。先列待确认问题、人答完再出测试点" if first == "clarify" else ""))
+        return 0
+    if args.action in ("practice", "drop", "restore"):
+        if not args.title:
+            out(f"要写需求编号：{qa_cmd()} req {args.action} R003")
+            return 1
+        d = ws.req_dir(args.title)
+        rid = d.name.split("-")[0]
+        meta = ws.req_meta(rid)
+        meta.pop("practice", None)
+        meta.pop("dropped", None)
+        if args.action == "practice":
+            meta["practice"] = True
+        elif args.action == "drop":
+            meta["dropped"] = now_iso()
+        ws.save()
+        n = drop_req_from_index(ws, d) if args.action != "restore" else 0
+        what = {"practice": "演练需求", "drop": "作废需求", "restore": "正常需求"}[args.action]
+        out(f"需求 {rid} 已标成{what}。" + (f"已从资料索引里删掉 {n} 个文件，以后建索引也会跳过它；不能并进知识库。" if args.action != "restore"
+                                         else f"下次 {qa_cmd()} index 会把它重新收进资料索引。"))
+        if args.action != "restore" and meta.get("merged"):
+            out("  ⚠️ 它的规则以前已经并进过知识库：要人去知识页里删掉（看 wiki/log.md 里这个需求那次改了哪几页）。")
         return 0
     if args.action == "modules":
         if not args.title:
@@ -269,7 +298,8 @@ def cmd_req(args) -> int:
         out("还没有需求。python qa.py req new \"标题\" --from 需求文件 --module 模块")
     for r in rows:
         mods = ws.req_meta(r["id"]).get("modules") or []
-        out(f"  {r['id']}  {r['name']}" + (f"〔{'、'.join(mods)}〕" if mods else "") + f"：{r['stage']}")
+        tag = f"【{r['excluded']}】" if r["excluded"] else ""
+        out(f"  {r['id']}  {tag}{r['name']}" + (f"〔{'、'.join(mods)}〕" if mods else "") + f"：{r['stage']}")
     return 0
 
 
@@ -471,8 +501,15 @@ def req_rows(ws: Ws) -> list[dict]:
         elif bench_runs(ws, rid):
             stage = f"在做模型对比：{qa_cmd()} bench report {rid}"
         else:
-            stage = f"待生成测试点：{qa_cmd()} prompt testpoints {rid}（或 gen testpoints {rid}）"
-        rows.append({"id": rid, "name": d.name, "stage": stage, "done": stage == "已定稿"})
+            st = clarify.state(ws, rid) if clarify.enabled(ws) else {"state": "done"}
+            stage = {"none": f"待澄清（先列待确认问题）：{qa_cmd()} gen clarify {rid}（或 prompt clarify {rid}）",
+                     "stale": f"需求原文改过了，要重新澄清：{qa_cmd()} gen clarify {rid}",
+                     "open": f"待人回答：{len(st.get('open_block') or [])} 个阻塞问题没答（{d.name}/{clarify.FILE} 的“结论”列）",
+                     }.get(st["state"], f"待生成测试点：{qa_cmd()} gen testpoints {rid}（或 prompt testpoints {rid}）")
+        excluded = req_excluded(ws.req_meta(rid))
+        if excluded == "已作废":
+            stage = "已作废"
+        rows.append({"id": rid, "name": d.name, "stage": stage, "done": stage == "已定稿", "excluded": excluded})
     return rows
 
 

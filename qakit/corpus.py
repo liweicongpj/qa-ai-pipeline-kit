@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -41,10 +42,17 @@ def open_index(ws: Ws, must: bool = True) -> qa_index.Index | None:
 BUILTIN_CORPORA = ("本工作区需求", "本工作区缺陷")
 
 
+def req_excluded(meta: dict) -> str:
+    """演练需求、作废需求：返回原因（给人看），正常需求返回空。"""
+    return "演练" if meta.get("practice") else ("已作废" if meta.get("dropped") else "")
+
+
 def builtin_corpora(ws: Ws) -> list[dict]:
     """工作区自己产生的资料也进索引：做过的需求（需求原文和最终测试点）、登记过的缺陷。
     这样 search 能查到以前需求里定下的新规则，history find 能查到本工作区发现的缺陷，不用等缺陷系统下次导出。"""
-    return [{"name": BUILTIN_CORPORA[0], "kind": "doc", "path": str(ws.reqs.resolve()), "only": ["需求.md", "最终测试点.md"]},
+    # 演练需求（接入时试流程用的、伪造的）和作废的需求不进索引：不然以后检索会把假规则、取消的规则当真
+    skip = [d.name for d in ws.req_dirs() if req_excluded(ws.req_meta(d.name.split("-")[0]))]
+    return [{"name": BUILTIN_CORPORA[0], "kind": "doc", "path": str(ws.reqs.resolve()), "only": ["需求.md", "最终测试点.md"], "skip_dirs": skip},
             {"name": BUILTIN_CORPORA[1], "kind": "defect", "path": str(ws.defects.resolve()), "glob": "D*.md"}]
 
 
@@ -320,6 +328,8 @@ def link_page_rows(ws: Ws) -> list[dict]:
         rows = []
         for r in table[1:]:
             c = {k: (r[i].strip().strip("`") if i is not None and i < len(r) else "") for k, i in cols.items()}
+            for k in ("from", "col", "to", "key"):  # 模型常在表名、字段名后面加括号注释（“mix（对象的键：鱼种 id）”）：去掉，说明留在依据里
+                c[k] = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", c[k]).strip().strip("`")
             if c["from"] and c["to"] and c["col"]:
                 c["verdict"] = next((v for v in LINK_VERDICTS if v == c["verdict"]), c["verdict"] or "待确认")
                 rows.append(c)
@@ -370,7 +380,11 @@ def link_page_problems(ws: Ws) -> list[str]:
                 cols = json.loads(t[0])
                 kv = qa_index.is_kv_table(cols)
                 if col and col not in cols and not (kv and name == r["from"]) and not col.endswith(".*"):
-                    probs.append(f"wiki/{LINK_PAGE}：表 {name} 没有字段“{col}”。字段：{'、'.join(cols[:30])}")
+                    # 键值参数表（只有“键、值”两列）：用参数名（buyback.mult）指某个参数是对的，表里有这个键就算
+                    if kv and idx.table_rows(name, [("键", col)], 1)[0]:
+                        continue
+                    probs.append(f"wiki/{LINK_PAGE}：表 {name} 没有字段“{col}”。字段：{'、'.join(cols[:30])}" +
+                                 ("（这是键值参数表：要指某个参数就写“键”列里的参数名，这个参数名表里没有）" if kv else ""))
     finally:
         idx.close()
     return probs
@@ -536,19 +550,127 @@ def in_req_dir(path: str, req_dir: Path | str | None) -> bool:
     return len(parts) >= 2 and parts[-2] == name
 
 
-def retrieved_context(ws: Ws, query: str, budget: int = 40000, exclude: Path | None = None) -> str:
-    """直接调模型生成测试点时，从资料索引里找相关的策划段落（含以前做过的需求）、历史缺陷和配置表，放进提示词。
-    exclude：这次需求自己的文件夹，它的需求原文已经在提示词里了，不重复放。"""
+def split_query(text: str, each: int = 2000, most: int = 12) -> list[str]:
+    """长需求按小节拆成几段分别检索（Markdown 标题、Excel 每个 Sheet 转出来的“# Sheet 名”都算小节），
+    这样第 3000 字以后的规则也参与检索。短需求（3000 字以内）整段检索，和以前一样。
+    小节太碎的合并，太长的按 each 字切开；段数超过 most 时相邻的合并，每段最多取 3000 字去检索。"""
+    text = text.strip()
+    if len(text) <= 3000:
+        return [text] if text else []
+    secs, cur = [], []
+    for line in text.splitlines():
+        if re.match(r"^#{1,4}\s", line) and sum(len(x) for x in cur) > 0:
+            secs.append("\n".join(cur))
+            cur = []
+        cur.append(line)
+    if cur:
+        secs.append("\n".join(cur))
+    pieces, buf = [], ""
+    for s in secs:
+        if len(buf) + len(s) <= each:
+            buf = (buf + "\n" + s).strip()
+            continue
+        if buf:
+            pieces.append(buf)
+        while len(s) > each:
+            pieces.append(s[:each])
+            s = s[each:]
+        buf = s.strip()
+    if buf:
+        pieces.append(buf)
+    if len(pieces) > most:
+        k = -(-len(pieces) // most)
+        pieces = ["\n".join(pieces[i:i + k]) for i in range(0, len(pieces), k)]
+    return [p[:3000] for p in pieces if p.strip()]
+
+
+def merge_hits(lists: list[list[dict]], limit: int, seen: set | None = None) -> list[dict]:
+    """几路检索结果轮流取：每段需求最相关的先进来，重复的只留一次。"""
+    seen = set() if seen is None else seen
+    res = []
+    for rnd in range(max((len(x) for x in lists), default=0)):
+        for lst in lists:
+            if rnd < len(lst):
+                h = lst[rnd]
+                key = (h["path"], h["title"], h["text"][:60])
+                if key in seen:
+                    continue
+                seen.add(key)
+                res.append(h)
+                if len(res) >= limit:
+                    return res
+    return res
+
+
+def table_names(ws: Ws) -> list[str]:
+    idx = open_index(ws, must=False)
+    if idx is None:
+        return []
+    try:
+        return [r[0] for r in idx.con.execute("SELECT name FROM tables")]
+    finally:
+        idx.close()
+
+
+def tables_in_text(names: list[str], text: str) -> list[str]:
+    """文字里写到的配置表（按第一次出现的先后）：认完整表名（economy/gear.rod），也认去掉文件名的后半截（gear.rod）。"""
+    found = []
+    for n in sorted(names, key=len, reverse=True):
+        short = n.split("/", 1)[1] if "/" in n else ""
+        pos = [i for i in (text.find(n), text.find(short) if len(short) >= 5 else -1) if i >= 0]
+        if pos and not any(n in f for f, _ in found):
+            found.append((n, min(pos)))
+    return [n for n, _ in sorted(found, key=lambda x: x[1])]
+
+
+def drop_req_from_index(ws: Ws, req_dir: Path) -> int:
+    """把某个需求文件夹里的文件从资料索引里删掉（标成演练、作废时用；以后建索引也会跳过它）。"""
+    idx = open_index(ws, must=False)
+    if idx is None:
+        return 0
+    try:
+        paths = [r[0] for r in idx.con.execute("SELECT path FROM files") if in_req_dir(r[0], req_dir)]
+        for p in paths:
+            idx.drop_file(p)
+    finally:
+        idx.close()
+    return len(paths)
+
+
+def retrieved_context(ws: Ws, query: str, budget: int = 40000, exclude: Path | None = None, modules: str = "",
+                      extra: str = "", tables_first: list[str] | None = None, rows: bool = False) -> str:
+    """直接调模型时，从资料索引里找相关的策划段落（含以前做过的需求）、历史缺陷和配置表，放进提示词。
+    exclude：这次需求自己的文件夹，它的需求原文已经在提示词里了，不重复放。
+    modules：需求标的模块名，拼在每段检索词后面。extra：耦合关系表查到的相关模块和共用数值，单独检索一路、最多占 3 段。
+    tables_first：知识页、需求里写到的配置表，排在检索到的表前面（光按需求原文搜，英文表名常常搜不到）。
+    rows：模型不能自己查表时（不支持工具、--no-tools），把这些表的行也放进来，不然它拿不到数值。
+    放不下时整段整段舍（排在后面的先舍），不截半段。"""
     from .wiki import annotate_obsolete  # noqa: E402  上层模块，在函数里导入免得循环
     idx = open_index(ws, must=False)
     if idx is None:
         return "（这个工作区没有建资料索引）"
     emb = ws.cfg.get("embedding")
+    queries = [q + (" " + modules if modules else "") for q in split_query(query)] or [modules or "需求"]
     try:
-        docs = annotate_obsolete(ws, [h for h in idx.search(query, ("doc",), k=16, emb=emb) if not in_req_dir(h["path"], exclude)][:12])
-        bugs = idx.search(query, ("defect",), k=8, emb=emb)
-        cfgs = idx.search(query, ("config",), k=5, emb=emb)
-        tables = [idx.table(h["title"]) for h in cfgs]
+        n = len(queries)
+        doc_limit = 12 if n == 1 else min(20, 12 + 2 * (n - 1))
+        seen: set = set()
+        main = merge_hits([[h for h in idx.search(q, ("doc",), k=16, emb=emb) if not in_req_dir(h["path"], exclude)] for q in queries],
+                          doc_limit - (3 if extra else 0), seen)
+        more = merge_hits([[h for h in idx.search(extra, ("doc",), k=8, emb=emb) if not in_req_dir(h["path"], exclude)]], 3, seen) if extra else []
+        docs = annotate_obsolete(ws, main + more)
+        if emb and main and "向量没用上" in (main[0].get("mode") or ""):
+            # 配了向量却没用上（向量模型没启动）：检索会悄悄退回只按关键词，换了说法的资料就搜不到。说出来，免得人以为在用向量
+            out(f"  ⚠️ {main[0]['mode']}：这次检索只按关键词。要用向量就先启动向量模型（{emb.get('provider')} / {emb.get('model', '')}）")
+        bugs = merge_hits([idx.search(q, ("defect",), k=8, emb=emb) for q in queries], 8)
+        found = merge_hits([idx.search(q, ("config",), k=5, emb=emb) for q in queries], 5)
+        first = [t["name"] for t in (idx.table(x) for x in tables_first or []) if t]
+        names = list(dict.fromkeys(first + [h["title"] for h in found]))[:max(5, min(10, len(first) + 3))]
+        tables = [t for t in (idx.table(x) for x in names) if t]
+        data = {}
+        if rows:
+            for t in tables:
+                data[t["name"]] = idx.table_rows(t["name"], [], 40)
     finally:
         idx.close()
     parts, used = [], 0
@@ -559,10 +681,25 @@ def retrieved_context(ws: Ws, query: str, budget: int = 40000, exclude: Path | N
         for h in hits:
             block = f"- 【{Path(h['path']).name} · {h['title']}】\n{h['text'].strip()[:1500]}"
             if used + len(block) > budget:
+                parts.append("（还有相关段落放不下，需要时用 search 查）")
                 break
             parts.append(block)
             used += len(block)
     if tables:
-        parts.append("### 可能相关的配置表（具体数值以表为准）")
-        parts += [f"- {t['name']}（{t['nrows']} 行）字段：{'、'.join(t['columns'][:25])}" for t in tables if t]
+        parts.append("### 可能相关的配置表（具体数值以表为准）" + ("：前面几张是知识页、需求里写到的表" if first else ""))
+        parts += [f"- {t['name']}（{t['nrows']} 行）字段：{'、'.join(t['columns'][:25])}" for t in tables]
+    if data:
+        parts.append("### 这些表的数值（这个模型不能自己查表，框架先查好放进来；每张最多 40 行）")
+        room = max(0, budget - used)
+        for t in tables:
+            hits, total = data[t["name"]]
+            cols = t["columns"][:25]
+            block = "\n".join([f"#### {t['name']}（共 {total} 行）", "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)] +
+                              ["| " + " | ".join((r[i] if i < len(r) else "").replace("|", "/")[:60] for i in range(len(cols))) + " |"
+                               for _, r in hits])
+            if len(block) > room:
+                parts.append(f"（{t['name']} 等表放不下了）")
+                break
+            parts.append(block)
+            room -= len(block)
     return "\n".join(parts) or "（资料索引里没找到相关内容）"

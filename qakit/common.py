@@ -128,17 +128,31 @@ def fit_text(text: str, n: int) -> str:
     return text[:head] + note.format(len(text) - head - tail) + (text[-tail:] if tail else "")
 
 
-def fit_parts(parts: list[str], budget: int) -> list[str]:
-    """几份资料一起压到 budget 字以内：小的整份留，大的按长短比例分剩下的字数（本地小模型上下文短时用）。"""
+def fit_parts(parts: list[str], budget: int, must: int = 1) -> list[str]:
+    """几份资料一起压到 budget 字以内（本地小模型上下文短时用）。parts 按重要程度排好：
+    前 must 份是核心（任务要用的需求、清单等），一个字不动；后面的按顺序放，放不下的那份留开头一截、再往后的整份舍掉，
+    舍了什么都在提示词里注明（能查资料的模型可以自己查）。核心本身就装不下时报错，不悄悄截断。"""
     total = sum(len(p) for p in parts)
     if total <= budget or not parts:
         return parts
-    budget = max(budget, 600 * len(parts))
-    small = [i for i, p in enumerate(parts) if len(p) <= budget / (2 * len(parts))]
-    room = budget - sum(len(parts[i]) for i in small)
-    big = [i for i in range(len(parts)) if i not in small]
-    big_total = sum(len(parts[i]) for i in big) or 1
-    return [p if i in small else fit_text(p, max(600, int(room * len(p) / big_total))) for i, p in enumerate(parts)]
+    need = sum(len(p) for p in parts[:must])
+    if need > budget:
+        raise QaError(f"这一步的核心资料就有 {need} 字，超过了这个模型的上限 {budget} 字（max_input_chars）：换上下文更大的模型，或把内容拆小。")
+    res, room = list(parts[:must]), budget - need
+    for p in parts[must:]:
+        if len(p) <= room:
+            res.append(p)
+            room -= len(p)
+            continue
+        title = p.strip().splitlines()[0][:40] if p.strip() else "资料"
+        note = f"{title}\n…（这部分放不下，舍掉了 {len(p)} 字：需要时用 search、cfg_show、read_doc、read_file 查）"
+        if room >= 1200:
+            res.append(fit_text(p, room))
+            room = 0
+        else:
+            res.append(note if room >= len(note) else "")
+            room = max(0, room - len(note))
+    return res
 
 
 def md_tables(text: str) -> list[list[list[str]]]:

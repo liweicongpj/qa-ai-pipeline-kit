@@ -17,6 +17,40 @@ def save_local(data: dict) -> None:
     write(LOCAL, json.dumps(data, ensure_ascii=False, indent=2))
 
 
+class file_lock:
+    """跨进程的简单文件锁：建锁文件成功就拿到锁；别人拿着就等（最多 120 秒）；锁文件放了超过 10 分钟当作没人用（上次进程崩了）。"""
+
+    def __init__(self, path: Path, wait: float = 120):
+        self.path, self.wait, self.fd = Path(path), wait, None
+
+    def __enter__(self):
+        import time  # noqa: E402
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        while True:
+            try:
+                self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self.fd, str(os.getpid()).encode())
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > 600:
+                        self.path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() - t0 > self.wait:
+                    raise QaError(f"等了 {int(self.wait)} 秒还拿不到锁 {self.path}（另一个命令还在写？确定没有在跑的命令就删掉这个文件）")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        self.path.unlink(missing_ok=True)
+        return False
+
+
 def find_ws(args) -> Path | None:
     if getattr(args, "ws", None):
         return Path(args.ws).resolve()
@@ -47,12 +81,41 @@ class Ws:
         self.state.setdefault("reqs", {})
         self.state.setdefault("autotest", {"runs": []})
         self.sources = json.loads(read(self.sources_path)) if self.sources_path.exists() else {}
+        self._loaded = json.loads(json.dumps(self.state))  # 读进来时的样子：保存时只把这次改了的部分合并回去
         self.raw, self.wiki, self.reqs = root / "raw", root / "wiki", root / "reqs"
         self.defects, self.auto = root / "defects", root / "autotest"
 
     def save(self) -> None:
-        write(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=2))
-        write(self.sources_path, json.dumps(self.sources, ensure_ascii=False, indent=2))
+        """几个命令同时跑（不同需求并行出测试点）时，各自只改自己那部分：加锁 → 重读磁盘上的最新状态 → 把这次改了的需求、改了的段落合并进去 → 写回。
+        不这样的话，后保存的会把先保存的整份盖掉。"""
+        # 就地合并、不换对象：调用的地方常常先拿着某个需求的状态（meta = ws.req_meta(rid)），存一次以后接着改，换了对象就会丢
+        with file_lock(self.root / ".qa" / "state.lock"):
+            disk = json.loads(read(self.state_path)) if self.state_path.exists() else {}
+            loaded = self._loaded
+            mine = self.state.setdefault("reqs", {})
+            for rid, meta in (disk.get("reqs") or {}).items():
+                ours, was = mine.get(rid), loaded.get("reqs", {}).get(rid)
+                if ours == was and ours != meta:  # 这个需求我没动、别人改了：用磁盘上的
+                    if isinstance(ours, dict):
+                        ours.clear()
+                        ours.update(meta)
+                    else:
+                        mine[rid] = meta
+            if isinstance(disk.get("autotest"), dict):  # 运行记录：别人新加的运行合并进来
+                at = self.state.setdefault("autotest", {"runs": []})
+                have = {r["dir"] for r in at.get("runs", [])}
+                extra = [r for r in disk["autotest"].get("runs", []) if r["dir"] not in have
+                         and r["dir"] not in {x["dir"] for x in loaded.get("autotest", {}).get("runs", [])}]
+                if extra:
+                    at["runs"] = sorted(at.get("runs", []) + extra, key=lambda r: r.get("time", ""))[-100:]
+            for k, val in disk.items():
+                if k in ("reqs", "autotest"):
+                    continue
+                if self.state.get(k) == loaded.get(k) and self.state.get(k) != val:  # 这一段我没动、别人改了
+                    self.state[k] = val
+            write(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=2))
+            self._loaded = json.loads(json.dumps(self.state))
+            write(self.sources_path, json.dumps(self.sources, ensure_ascii=False, indent=2))
 
     def save_cfg(self) -> None:
         write(self.root / CONFIG, json.dumps(self.cfg, ensure_ascii=False, indent=2))
@@ -160,11 +223,13 @@ def git(ws: Ws, *args: str, check: bool = True):
 
 
 def git_commit(ws: Ws, msg: str, push_after: bool = True) -> bool:
-    """只提交工作区这个文件夹里的改动（工作区放在别的仓库里时也不会带上外面的改动）；开了自动推送就顺手推到项目仓库。"""
-    git(ws, "add", "-A", "--", ".")
-    if not git(ws, "diff", "--cached", "--name-only", "--", ".").stdout.strip():
-        return False
-    git(ws, "commit", "-q", "-m", msg, "--", ".")
+    """只提交工作区这个文件夹里的改动（工作区放在别的仓库里时也不会带上外面的改动）；开了自动推送就顺手推到项目仓库。
+    几个命令同时跑时排队提交（git 同一时间只能有一个在改暂存区）。"""
+    with file_lock(ws.root / ".qa" / "git.lock"):
+        git(ws, "add", "-A", "--", ".")
+        if not git(ws, "diff", "--cached", "--name-only", "--", ".").stdout.strip():
+            return False
+        git(ws, "commit", "-q", "-m", msg, "--", ".")
     if push_after and ws.cfg.get("auto_push") and own_repo(ws) and remote_url(ws):
         ok, why = push(ws, interactive=False)
         out("（已自动推送到项目仓库）" if ok else f"（自动推送没成功：{why}。在你自己的终端里运行 {qa_cmd()} sync，第一次会弹出登录）")

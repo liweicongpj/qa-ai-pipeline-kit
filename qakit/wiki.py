@@ -238,22 +238,59 @@ def normalize_modules(ws: Ws, names: list[str]) -> tuple[list[str], list[tuple[s
     return mods, hints, unknown
 
 
+NEGATION = re.compile(r"不变|不改|不动|不受影响|不影响|不做|不涉及|不包括|不包含|不含|无需|无须|照旧|保持原样|保持不变|不在范围")
+OUT_OF_SCOPE = re.compile(r"不做|不包括|不包含|范围外|不在范围|不改的|不涉及")
+
+
+def split_negated(text: str) -> tuple[str, str]:
+    """把需求拆成“要做的”和“说不变、不做的”两部分：标题是“不做的”“范围外”的整节，和带“不变、不改、不影响”的分句算后者。"""
+    keep, neg, skip_level = [], [], 0
+    for line in text.splitlines():
+        h = re.match(r"^(#{1,6})\s*(.*)", line)
+        if h:
+            level = len(h.group(1))
+            if skip_level and level <= skip_level:
+                skip_level = 0
+            if OUT_OF_SCOPE.search(h.group(2)):
+                skip_level = level
+                continue
+        if skip_level:
+            neg.append(line)
+            continue
+        for clause in re.split(r"(?<=[。；;，,！!？?])|\s+-\s+", line):
+            (neg if NEGATION.search(clause) else keep).append(clause)
+        keep.append("\n")
+    return "".join(keep), "\n".join(neg)
+
+
 def suggest_modules(ws: Ws, text: str, top: int = 6) -> list[tuple[str, float, list[str]]]:
     """按需求内容推荐涉及哪些模块：需求里直接写到的模块名或别名、知识库模块页和需求的相似度、
     需求提到的共用数值（耦合表里改它、读它的模块）、检索到的同类历史缺陷所属的模块。"""
     cat = module_catalog(ws)
     names = {m["name"] for m in cat}
     score, why, wrote, read_ = {}, {}, {}, {}
+    text, neg = split_negated(text)  # “鱼护不变”“不做跨服”这类说法单独拿出来：只算回归，不算要改的模块
 
     def add(mod: str, s: float, reason: str | None = None) -> None:
         score[mod] = score.get(mod, 0) + s
         if reason and reason not in why.setdefault(mod, []):
             why[mod].append(reason)
 
+    title = next((x for x in text.splitlines() if x.strip()), "")
     for m in cat:
         hit = [n for n in [m["name"]] + m["aliases"] if len(n) >= 2 and n in text]
         if hit:
-            add(m["name"], 3, f"需求里写到“{hit[0]}”")
+            # 两个字的别名（“开场”“老周”）常常只是别的词的一部分，分量小一些；写到的次数越多、标题里写到的，越像是这次要改的模块
+            strong = [n for n in hit if n == m["name"] or len(n) >= 3]
+            if strong:
+                s = 4 + min(2.0, 0.5 * (sum(text.count(n) for n in strong) - 1)) + (1.5 if any(n in title for n in strong) else 0)
+            else:
+                s = 3 + min(1.0, 0.25 * (sum(text.count(n) for n in hit) - 1))
+            add(m["name"], s, f"需求里写到“{hit[0]}”")
+            continue
+        hit = [n for n in [m["name"]] + m["aliases"] if len(n) >= 2 and n in neg]
+        if hit:
+            add(m["name"], 1, f"需求里说“{hit[0]}”不变或不做（回归要测，不一定要改）")
     pages = {p.stem: bigrams(read(p)) for p in (ws.wiki / "modules").glob("*.md")} if (ws.wiki / "modules").exists() else {}
     if pages:
         q = bigrams(text)
@@ -263,18 +300,21 @@ def suggest_modules(ws: Ws, text: str, top: int = 6) -> list[tuple[str, float, l
                 df[b] = df.get(b, 0) + 1
         sims = {m: sum(1 / df[b] for b in g & q) for m, g in pages.items()}  # 越少模块用到的词越说明问题
         best = max(sims.values()) if sims else 0
-        for m, s in sims.items():
+        for m, s in sims.items():  # 只有整理过页的模块才有这一项：分量放小，免得压过需求里直接写到、但还没整理页的模块
             if best and s >= 0.6 * best:
-                add(m, 2 * s / best, "和这个模块的知识库页内容最相近" if s == best else "和这个模块的知识库页内容相近")
+                add(m, 1.2 * s / best, "和这个模块的知识库页内容最相近" if s == best else "和这个模块的知识库页内容相近")
     for row in coupling_rows(ws):
         words = [w for w in re.split(r"[（）()、/\s]+", row["value"]) + row["keywords"] if len(w) >= 2]
         hit = next((w for w in words if w in text), None)
         if hit:  # 需求提到某个共用数值：主要说明“改它的模块”涉及；一行涉及的模块越多，每个分得越少
-            for mod in row["writers"]:
-                add(mod, 1.2 / len(row["writers"]))
+            # 耦合表里写的名字统一成清单里的模块名；写成函数名、界面名等清单里没有的不算（AI 偶尔把代码函数写进“会改它的模块”）
+            writers = normalize_modules(ws, row["writers"])[0] if names else row["writers"]
+            readers = normalize_modules(ws, row["readers"])[0] if names else row["readers"]
+            for mod in writers:
+                add(mod, 1.2 / len(writers))
                 wrote.setdefault(mod, []).append(hit)
-            for mod in row["readers"]:
-                add(mod, 0.3 / len(row["readers"]))
+            for mod in readers:
+                add(mod, 0.3 / len(readers))
                 read_.setdefault(mod, []).append(hit)
     for mod, ws_ in wrote.items():
         why.setdefault(mod, []).append(f"需求提到“{'”“'.join(dict.fromkeys(ws_))}”，耦合表里会改它")
@@ -340,6 +380,8 @@ def obsolete_rows(ws: Ws) -> list[dict]:
         for r in table[1:]:
             c = {k: (r[i].strip() if i is not None and i < len(r) else "") for k, i in cols.items()}
             c["doc"], c["text"] = c["doc"].strip("`"), c["text"].strip("“”\"'「」`")
+            if re.fullmatch(r"[（(]?\s*(整|全)(节|份|篇|个|段)[^）)]{0,12}(作废|过时|不用)\s*[）)]?|[（(]?(空|无|—|-)[）)]?", c["text"]):
+                c["text"] = ""  # 模型写“（整节作废）”表示整节过时：等同于原文那格留空
             if c["doc"]:
                 rows.append(c)
         return rows
@@ -359,12 +401,19 @@ def _snippet_re(snippet: str) -> re.Pattern:
 
 
 def _section_ok(section: str, title: str) -> bool:
-    """章节对不对得上：原样包含就算；模型常写成“§7 钓具强化（门槛表）”，去掉编号和括号里的补充再比一次。"""
+    """章节对不对得上：原样包含就算；模型常写成“§7 钓具强化（门槛表）”“§4.5”，去掉 § 和编号、括号里的补充再比。
+    括号要两边一起去掉：文档标题本身带括号（“2. 一场钓鱼（3 分钟）的操作”）时，只去一边就永远对不上。"""
     if not section or section in title:
         return True
-    core = re.sub(r"[（(][^）)]*[）)]", "", section)
-    core = re.sub(r"^[§#\s\d.、．]+", "", core).strip()
-    return bool(core) and core in title
+    paren = lambda s: re.sub(r"[（(][^）)]*[）)]", "", s)
+    no_mark = section.lstrip("§#").strip()
+    if no_mark and (no_mark in title or paren(no_mark) in paren(title)):
+        return True
+    core = re.sub(r"^[§#\s\d.、．]+", "", paren(section)).strip()
+    if core and core in paren(title):
+        return True
+    num = re.match(r"^[§#\s]*(\d+(?:\.\d+)*)", section)  # 只写了编号（§4.5）：标题里有“4.5”这个小节号就算
+    return bool(num) and bool(re.search(rf"(^|[ >　]){re.escape(num.group(1))}(?![\d])", title))
 
 
 def annotate_obsolete(ws: Ws, hits: list[dict], reorder: bool = True) -> list[dict]:
@@ -408,14 +457,19 @@ def obsolete_problems(ws: Ws) -> list[str]:
         for r in rows:
             paths, _ = qa_index.file_chunks(idx, r["doc"])
             if not paths:
-                if not (ws.raw / r["doc"]).exists():
+                name = re.sub(r"[（(][^）)]*[）)]\s*$", "", r["doc"]).strip()
+                if idx.con.execute("SELECT 1 FROM tables WHERE name=?", (name,)).fetchone():
+                    probs.append(f"wiki/{OBSOLETE}：“{r['doc']}”是配置表，不是文档。过时资料只登记文档里过时的那句原文；"
+                                 "配置表的注释、旧值和现行规则对不上的，不要登记在这里，写进相关模块页的“## 待确认”（写清表名、字段、两边各是什么）")
+                elif not (ws.raw / r["doc"]).exists():
                     probs.append(f"wiki/{OBSOLETE}：资料索引里没有“{r['doc']}”（文件名写错了，或资料被删了）")
                 continue
             if not r["text"]:
                 continue
             chunks = idx.con.execute("SELECT title, text FROM chunks WHERE path=?", (paths[0],)).fetchall()
             pat = _snippet_re(r["text"])
-            if not any(pat.search(t) for title, t in chunks if _section_ok(r["section"], title)):
+            # 连小节标题一起找：过时的那句有时就写在标题里（“### 4.2 设施（首发 6 种，各 0~5 级）”），段落正文里没有
+            if not any(pat.search(title + "\n" + t) for title, t in chunks if _section_ok(r["section"], title)):
                 probs.append(f"wiki/{OBSOLETE}：在“{r['doc']}”{('的“' + r['section'] + '”') if r['section'] else ''}里找不到“{r['text'][:30]}”（文档可能改过了，更新登记）")
     finally:
         idx.close()
@@ -440,6 +494,23 @@ def todo_items(ws: Ws) -> list[tuple[str, str]]:
             seen.add(key[:40])
             items.append((rel, s))
     return items
+
+
+def ensure_index(ws: Ws) -> list[str]:
+    """新写的知识页没进 wiki/index.md 的，框架自己补一行（页名 + 页标题），不为这种机械活让模型返工。返回补了哪些页。"""
+    index = ws.wiki / "index.md"
+    if not index.exists():
+        return []
+    text, add = read(index), []
+    for p in ws.wiki_pages():
+        rel = p.relative_to(ws.wiki).as_posix()
+        if rel in ("index.md", "log.md") or p.name in text or rel in text:
+            continue
+        title = next((re.sub(r"^#+\s*", "", x).strip() for x in read(p).splitlines() if x.startswith("#")), p.stem)
+        add.append(f"- {rel}：{title}（框架自动补的目录行，人审时可以改说明）")
+    if add:
+        write(index, text.rstrip("\n") + "\n" + "\n".join(add) + "\n")
+    return [a.split("：")[0][2:] for a in add]
 
 
 def wiki_check(ws: Ws) -> tuple[list[str], dict]:
@@ -469,6 +540,15 @@ def wiki_check(ws: Ws) -> tuple[list[str], dict]:
     if len(ws.modules()) >= 2 and not coupling_rows(ws):
         problems.append(f"有 {len(ws.modules())} 个模块，但没有耦合关系表 wiki/{COUPLING}（或表头里没有“共用的数值”这一列）")
     cat = module_catalog(ws)
+    for m in cat:
+        if re.search(r"[/\\]", m["name"]):
+            fixed = re.sub(r"[/\\]", "、", m["name"])
+            problems.append(f"模块名“{m['name']}”带斜杠：页面会被存进子文件夹、框架认不出这个模块有页。"
+                            f"改成顿号（例如“{fixed}”），模块清单、模块页文件名、别处引用一起改")
+    mdir = ws.wiki / "modules"
+    for p in sorted(mdir.rglob("*.md")) if mdir.exists() else []:
+        if p.parent != mdir:
+            problems.append(f"wiki/{p.relative_to(ws.wiki).as_posix()}：模块页要直接放在 wiki/modules/ 下，不能在子文件夹里（模块名带了斜杠？）")
     if any(m["listed"] for m in cat):
         for m in cat:
             if not m["listed"]:
@@ -536,8 +616,13 @@ def mark_feedback(ws: Ws, ids: str) -> list[str]:
             write(f, set_field(read(f), "已回流", f"是（{today()}）"))
         elif raw_id.startswith("R"):
             ws.req_meta(ws.req_dir(raw_id).name.split("-")[0])["fed_back"] = today()
+        elif re.fullmatch(r"\d{8}-\d{6}", raw_id):  # 一次运行：归因时发现的耦合回流过了
+            run = next((r for r in ws.state["autotest"]["runs"] if Path(r["dir"]).name == raw_id), None)
+            if not run:
+                raise QaError(f"没有运行 {raw_id}")
+            run["coupling_fed"] = today()
         else:
-            raise QaError(f"看不懂 {raw_id}：缺陷写 D001，需求写 R001")
+            raise QaError(f"看不懂 {raw_id}：缺陷写 D001，需求写 R001，运行写运行目录名（如 20261129-180000）")
         marked.append(raw_id)
     return marked
 

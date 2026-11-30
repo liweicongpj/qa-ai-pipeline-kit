@@ -5,12 +5,14 @@ from pathlib import Path
 
 import qa_index
 
-from .common import out, qa_cmd, render
+from .common import out, qa_cmd, read, render, section
 from .workspace import ws_from_args
 from .ingest import raw_changes
 from .corpus import corpus_changes, index_pending
 from .wiki import coupling_text, module_catalog, normalize_modules
 from .reqs import defect_info, parse_review, pending_change
+from .corpus import req_excluded
+from . import clarify
 
 from typing import TYPE_CHECKING
 
@@ -18,7 +20,7 @@ if TYPE_CHECKING:
     from .workspace import Ws
 
 
-PROMPTS = ("wiki-build", "wiki-update", "wiki-merge", "wiki-lint", "testpoints", "req-change", "cfg-check", "tests-plan", "tests-write",
+PROMPTS = ("wiki-build", "wiki-update", "wiki-merge", "wiki-lint", "clarify", "testpoints", "req-change", "cfg-check", "api-doc", "tests-plan", "tests-write",
            "triage", "feedback")
 
 
@@ -38,11 +40,20 @@ def feedback_items(ws: Ws) -> tuple[list[str], list[str]]:
                      (f"。原因：{d['cause'][:200]}" if d["cause"] else "") + (f"。以后怎么测：{d['howto'][:200]}" if d["howto"] else ""))
         ids.append(d["id"])
     for rid, m in ws.state["reqs"].items():
-        if m.get("added") and not m.get("fed_back"):
+        if m.get("added") and not m.get("fed_back") and not req_excluded(m):  # 演练、作废的需求补的点不回流
             rv = ws.req_dir(rid) / "审核.md"
             if rv.exists():
                 items += [f"- 需求 {rid} 审核时人工补充的测试点：{a}" for a in parse_review(rv)[1]["added"]]
                 ids.append(rid)
+    for run in ws.state["autotest"]["runs"]:  # 执行、归因时暴露出来的耦合（运行时发现）
+        tri = ws.root / run["dir"] / "归因.md"
+        if run.get("coupling_fed") or not tri.exists():
+            continue
+        sec = section(read(tri), "新发现的耦合")
+        if sec:
+            name = Path(run["dir"]).name
+            items.append(f"- 运行 {name} 归因时发现的耦合（耦合方式写“运行时发现”，来源写这次运行）：\n{sec[:1500]}")
+            ids.append(name)
     return items, ids
 
 
@@ -53,7 +64,7 @@ def last_run(ws: Ws) -> dict | None:
 
 def untriaged_runs(ws: Ws) -> list[dict]:
     """有失败、却没写归因（运行目录里没有 归因.md）的运行，旧的在前。"""
-    return [r for r in ws.state["autotest"]["runs"] if r["failed"] and not (ws.root / r["dir"] / "归因.md").exists()]
+    return [r for r in ws.state["autotest"]["runs"] if (r["failed"] or r.get("xfailed")) and not (ws.root / r["dir"] / "归因.md").exists()]
 
 
 def triage_target(ws: Ws, which: str | None) -> dict | None:
@@ -82,6 +93,17 @@ class StepSkip(Exception):
         self.code = code
 
 
+def run_env(t: dict | None = None) -> str:
+    """跑用例的机器：被测服务配了 run_os（比如 Jenkins 在 Linux 上跑）就按配的写，没配就按现在这台机器。
+    不管哪个系统，都要求写跨平台的代码：用例常常在一台机器上写、在另一台（服务器、别人的电脑）上跑。"""
+    import platform  # noqa: E402
+    import sys  # noqa: E402
+    here = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
+    where = (t or {}).get("run_os") or f"{here}（现在这台机器；在别的机器上跑就用 qa.py target set 名字 --os 系统 写上）"
+    return (f"{where}，Python {platform.python_version()}。写成跨平台的：调命令行工具（npx、node、npm 等）先用 shutil.which 找完整路径再调"
+            "（Windows 上 npx 实际是 npx.cmd，直接写 \"npx\" 会报找不到文件），路径用 pathlib 拼，不要写死盘符、斜杠方向")
+
+
 def prompt_values(ws: Ws, name: str, args) -> dict:
     """某一步任务说明要填的变量。打印任务说明（prompt）和直接调模型（gen）共用这一份。"""
     if name not in PROMPTS:
@@ -96,6 +118,20 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
         v.update(req_values(ws, req))
         if name == "testpoints" and (ws.root / v["req_dir"] / "测试点.md").exists() and not force:
             raise StepSkip(f"{v['req_dir']}/测试点.md 已经有了。要重新生成就加 --force（之后审核表也要 --force 重建）。")
+        if name == "testpoints":
+            v["clarified"] = clarify.conclusions(ws, v["req"])
+            if getattr(args, "no_clarify", False):
+                ws.req_meta(v["req"])["no_clarify"] = True
+            else:
+                why = clarify.gate(ws, v["req"], qa_cmd())
+                if why:
+                    raise StepSkip(why)
+    if name == "clarify":
+        if not req:
+            raise StepSkip(f"要指定需求编号：{qa_cmd()} prompt clarify R001")
+        v.update(req_values(ws, req))
+        v["answered"] = clarify.answered_text(ws, v["req"])
+        v["clarify_file"] = f"{v['req_dir']}/{clarify.FILE}"
     if name in ("req-change", "cfg-check"):
         if not req:
             raise StepSkip(f"要指定需求编号：{qa_cmd()} prompt {name} R002")
@@ -106,19 +142,29 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
             if not ch:
                 raise StepSkip(f"需求 {rid} 没有待处理的变更。原文件改了先运行 {qa_cmd()} req refresh {rid}")
             v["change_dir"] = ch["dir"]
+            # 做过澄清的需求，原文改了要先重新澄清（答过的保留），阻塞问题答完再出测试点变更
+            if clarify.path_of(ws, rid).exists() and not getattr(args, "no_clarify", False):
+                why = clarify.gate(ws, rid, qa_cmd())
+                if why:
+                    raise StepSkip(why)
         else:
             m = ws.req_meta(rid)
             changed = [n for n, (path, sig) in (m.get("cfg_refs") or {}).items() if Path(path).exists() and qa_index.file_sig(Path(path)) != sig]
             v["cfg_changed"] = changed
             v["cfg_note"] = ((f"改过的配置表：{'、'.join(changed)}。" if changed else "") +
                              (f"最终测试点里还有 {m.get('cfg_pending')} 处“待配表”。" if m.get("cfg_pending") else "")) or "（框架没发现变化，按需要核对）"
-    if name in ("tests-plan", "tests-write"):
+    if name in ("tests-plan", "tests-write", "api-doc"):
         tname, t = ws.target(getattr(args, "target", None))
         v.update({"target": tname, "api_dir": f"autotest/{t['api']}", "tests_dir": f"autotest/{t['tests']}",
+                  "req_example": f"{v['req']}-T03" if v.get("req") else "R001-T03",
+                  "run_env": run_env(t),
                   "target_opt": "" if tname == "default" else f" --target {tname}",
                   "focus": (f"重点覆盖 {v['req_dir']}/最终测试点.md 里能用接口验证的测试点；" if req else ""),
                   "api_note": ""})
-        if not ws.api_files(tname):  # 接口还没出：先出清单和用例骨架，不用等开发做完
+        if name == "api-doc" and ws.access != "source":
+            raise StepSkip("这一步要能读代码（完整代码权限）。没有代码的：接口文档靠抓包整理（ingest --har）或开发补。")
+        v["has_source"] = "能读代码：" if ws.access == "source" else ""
+        if not ws.api_files(tname) and name != "api-doc":  # 接口还没出：先出清单和用例骨架，不用等开发做完
             v["api_note"] = (f"注意：{v['api_dir']}/ 里还没有接口文档（开发还没做完）。先按需求和最终测试点设计：接口相关的步骤写“等接口”，"
                              "写代码时给这些用例加 @pytest.mark.skip(reason=\"等接口\")，只写好数据准备和断言思路；"
                              f"接口文档到了（{qa_cmd()} ingest <接口文档> --api{v['target_opt']}）status 会提醒补全。")
@@ -142,8 +188,14 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
     if name == "wiki-build":
         asked = [m.strip() for m in (getattr(args, "module", None) or "").replace("，", ",").split(",") if m.strip()]
         cat, built = module_catalog(ws), set(ws.modules())
-        v["scope_modules"], v["catalog_only"] = [], False
-        if asked:
+        v["scope_modules"], v["catalog_only"], v["xref"] = [], False, bool(getattr(args, "xref", False))
+        if v["xref"]:
+            v["scope"] = ("交叉补全：模块页都整理完了，这次不写模块页，只核几张共用表。看下面每个模块页里讲依赖、耦合、配置的小节："
+                          "1）两个模块页都提到、耦合关系表里却没有的共用数值、调用、事件，补进耦合关系表；"
+                          "2）风险清单补跨模块的风险；3）配置关联、过时资料补漏；"
+                          "4）模块页之间说法矛盾的（同一个数值、规则两页写得不一样），不要改模块页，写进“## 给人看的说明”，列清是哪两页、各怎么写的。"
+                          "只能写耦合关系、风险清单、过时资料、配置关联这几张表；要看模块页全文用 read_file。")
+        elif asked:
             norm, hints, unknown = normalize_modules(ws, asked)
             names = norm + unknown + [k for _, ks in hints for k in ks]
             v["scope_modules"] = names
@@ -162,15 +214,19 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
             raise StepSkip(f"要指定需求编号：{qa_cmd()} prompt wiki-merge R002")
         v.update(req_values(ws, req))
         d = ws.root / v["req_dir"]
+        why = req_excluded(ws.req_meta(v["req"]))
+        if why:
+            raise StepSkip(f"需求 {v['req']} 是{why}需求，不并进知识库（要并就先 {qa_cmd()} req restore {v['req']}）。")
         if not (d / "最终测试点.md").exists():
             raise StepSkip(f"需求 {v['req']} 还没定稿：先 review、accept，再把新规则并进知识库。")
+        v["clarified"] = clarify.conclusions(ws, v["req"])
         rows, _ = parse_review(d / "审核.md") if (d / "审核.md").exists() else ([], {})
         wrong = [f"- {r['no']}：{r['point']}" for r in rows if r["verdict"] == "否决" and r["reason"] == "不符合规则"]
         v["wrong"] = "\n".join(wrong) or "（没有）"
     if name == "triage":
         run = getattr(args, "run", None)
         lr = triage_target(ws, run)
-        if not lr or not lr["failed"]:
+        if not lr or not (lr["failed"] or lr.get("xfailed")):
             raise StepSkip("没有要归因的失败（每次有失败的运行都写过 归因.md 了）。" if not run else f"找不到有失败的运行：{run}", 0)
         v.update({"run_dir": lr["dir"], "failed": "\n".join(f"- {x}" for x in lr["failed"]), "target": lr.get("target", "default"),
                   "note": triage_note(ws, lr), "run": lr})
