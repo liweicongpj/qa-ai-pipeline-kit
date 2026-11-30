@@ -590,7 +590,11 @@ def cmd_wiki(args) -> int:
     if not args.message:
         out("要写提交说明：python qa.py wiki commit -m \"改了什么\"")
         return 1
-    marked = mark_feedback(ws, args.feedback) if args.feedback else []
+    fb = args.feedback
+    if fb and fb.strip().lower() == "auto":  # 网页、脚本用：把现在所有待回流的（漏测缺陷、审核补充、运行时发现的耦合）都标成已回流
+        from .prompts import feedback_items  # noqa: E402  上层模块，在函数里导入免得循环
+        fb = ",".join(feedback_items(ws)[1])
+    marked = mark_feedback(ws, fb) if fb else []
     merged = mark_merged(ws, args.merged) if getattr(args, "merged", None) else []
     snapshot = {ws.rel(p): sha256(p) for p in ws.raw_files()}
     entry = {"time": now_iso(), "message": args.message, "sources": snapshot, "feedback": marked, "merged": merged}

@@ -225,6 +225,11 @@ def git(ws: Ws, *args: str, check: bool = True):
 def git_commit(ws: Ws, msg: str, push_after: bool = True) -> bool:
     """只提交工作区这个文件夹里的改动（工作区放在别的仓库里时也不会带上外面的改动）；开了自动推送就顺手推到项目仓库。
     几个命令同时跑时排队提交（git 同一时间只能有一个在改暂存区）。"""
+    gi = ws.root / ".gitignore"
+    text = read(gi) if gi.exists() else ""
+    if ".qa/*.lock" not in text:  # 排队用的锁文件不进 git（以前 git add -A 把正拿着的锁文件也提交了）
+        write(gi, (text.rstrip("\n") + "\n" if text else "") + ".qa/*.lock\n")
+        git(ws, "rm", "-q", "--cached", "--ignore-unmatch", ".qa/git.lock", ".qa/state.lock", ".qa/calls.lock", check=False)
     with file_lock(ws.root / ".qa" / "git.lock"):
         git(ws, "add", "-A", "--", ".")
         if not git(ws, "diff", "--cached", "--name-only", "--", ".").stdout.strip():

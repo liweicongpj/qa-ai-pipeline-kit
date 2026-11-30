@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
-from .common import QaError, now_iso, out, qa_cmd, run, stamp, sub_env, write
+from .common import QaError, now_iso, out, qa_cmd, read, run, stamp, sub_env, write
 from .workspace import git_commit, run_hook, ws_from_args
 
 from typing import TYPE_CHECKING
@@ -120,6 +120,57 @@ def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, node
     return res
 
 
+def test_docs(ws: Ws, t: dict) -> dict[str, str]:
+    """每个用例文档字符串的第一行（“TC-03 R001-T03 正好等于爆护线时算爆护”），按“模块名::函数名”查。"""
+    import ast  # noqa: E402
+    docs = {}
+    for p in sorted((ws.auto / t["tests"]).rglob("test_*.py")):
+        try:
+            tree = ast.parse(read(p))
+        except SyntaxError:
+            continue
+        mod = ".".join(p.relative_to(ws.auto).with_suffix("").parts)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                first = next((x.strip() for x in (ast.get_docstring(node) or "").splitlines() if x.strip()), "")
+                docs[f"{mod}::{node.name}"] = first
+    return docs
+
+
+def result_detail(ws: Ws, t: dict, junit: Path, st: str) -> str:
+    """结果明细：一个用例一行——用例编号和名称（文档字符串第一行）、对应测试点、结果、原因。给人看哪条过了、哪条没过、为什么。"""
+    docs = test_docs(ws, t)
+    rows, cnt = [], {}
+    if junit.exists():
+        for tc in ET.parse(junit).getroot().iter("testcase"):
+            tid = f"{tc.get('classname')}::{tc.get('name')}"
+            fail, err, sk = tc.find("failure"), tc.find("error"), tc.find("skipped")
+            if fail is not None and "XPASS(strict)" in (fail.get("message") or "") + (fail.text or ""):
+                res, why = "等实现的做好了", "去掉 xfail 标记、关缺陷"
+            elif fail is not None or err is not None:
+                node = fail if fail is not None else err
+                res = "失败" if fail is not None else "出错"
+                why = (node.get("message") or (node.text or "").strip().splitlines()[-1:] or [""])
+                why = why if isinstance(why, str) else why[0]
+            elif sk is not None and sk.get("type") == "pytest.xfail":
+                res, why = "预期失败（等实现）", sk.get("message") or ""
+            elif sk is not None:
+                res, why = "跳过（没测到）", sk.get("message") or ""
+            else:
+                res, why = "通过", ""
+            cnt[res] = cnt.get(res, 0) + 1
+            doc = docs.get(tid, "")
+            pts = "、".join(dict.fromkeys(re.findall(r"R\d{3,}-T\d+", doc))) or "（没写）"
+            name = re.sub(r"R\d{3,}-T\d+", "", doc).strip(" 　、,，") or tc.get("name")
+            cell = lambda s: str(s).replace("|", "/").replace("\n", " ").strip()[:200]
+            rows.append((0 if res in ("失败", "出错") else 1 if res.startswith("等实现") else 2 if res.startswith("预期") else 3 if res.startswith("跳过") else 4,
+                         f"| {cell(name)} | {pts} | {res} | {cell(why)} | {cell(tc.get('name'))} |"))
+    head = [f"# 结果明细：运行 {st}", "", "　".join(f"{k} {n} 个" for k, n in cnt.items()) or "没有结果", "",
+            "失败的排在最前面。“原因”是断言或报错的第一句；要看完整报错打开同目录的 pytest输出.txt，按用例函数名搜。", "",
+            "| 用例 | 对应测试点 | 结果 | 原因 | 用例函数 |", "|---|---|---|---|---|"]
+    return "\n".join(head + [r for _, r in sorted(rows, key=lambda x: x[0])]) + "\n"
+
+
 def node_path(ws: Ws, tid: str) -> str:
     """junit 里的用例名（tests.test_x::test_y）换成 pytest 认的路径（autotest/tests/test_x.py::test_y）。"""
     mod, _, name = tid.partition("::")
@@ -221,7 +272,9 @@ def cmd_autotest(args) -> int:
                   for r, ids in sorted(reasons.items(), key=lambda kv: -len(kv[1]))] + [""]
     if summary["total"] == 0:
         lines += ["没跑出任何用例，看 pytest输出.txt。", ""]
+    lines.append(f"逐条结果（每个用例对应哪条测试点、通过没有、没通过的原因）：{ws.rel(run_dir / '结果明细.md')}")
     write(run_dir / "摘要.md", "\n".join(lines))
+    write(run_dir / "结果明细.md", result_detail(ws, t, run_dir / "junit.xml", st))
     out("\n".join(lines[2:]).strip())
     out("")
     if failed or xf:

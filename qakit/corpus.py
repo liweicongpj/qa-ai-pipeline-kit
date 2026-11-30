@@ -379,6 +379,9 @@ def link_page_problems(ws: Ws) -> list[str]:
                     continue
                 cols = json.loads(t[0])
                 kv = qa_index.is_kv_table(cols)
+                parts = [x.strip() for x in re.split(r"[、,，/]", col) if x.strip()] if col else []
+                if len(parts) > 1 and all(x in cols for x in parts):  # 一格写了几个字段（“unlockPondLv、jin”），逐个都有就算对
+                    continue
                 if col and col not in cols and not (kv and name == r["from"]) and not col.endswith(".*"):
                     # 键值参数表（只有“键、值”两列）：用参数名（buyback.mult）指某个参数是对的，表里有这个键就算
                     if kv and idx.table_rows(name, [("键", col)], 1)[0]:

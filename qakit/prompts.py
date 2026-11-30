@@ -157,6 +157,7 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
         tname, t = ws.target(getattr(args, "target", None))
         v.update({"target": tname, "api_dir": f"autotest/{t['api']}", "tests_dir": f"autotest/{t['tests']}",
                   "req_example": f"{v['req']}-T03" if v.get("req") else "R001-T03",
+                  "req_title": ws.req_dir(v["req"]).name if v.get("req") else "（按知识库和接口文档）",
                   "run_env": run_env(t),
                   "target_opt": "" if tname == "default" else f" --target {tname}",
                   "focus": (f"重点覆盖 {v['req_dir']}/最终测试点.md 里能用接口验证的测试点；" if req else ""),

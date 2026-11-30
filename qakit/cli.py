@@ -60,7 +60,7 @@ def main(argv=None) -> int:
     p = sp.add_parser("wiki", help="知识库：check 格式检查 / commit 提交 / todo 待确认清单")
     p.add_argument("action", choices=["check", "commit", "todo"])
     p.add_argument("-m", "--message")
-    p.add_argument("--feedback", help="这次提交回流了哪些缺陷 / 需求，如 D001,R002")
+    p.add_argument("--feedback", help="这次提交回流了哪些缺陷 / 需求 / 运行，如 D001,R002；写 auto 表示现在所有待回流的")
     p.add_argument("--merged", help="这次提交并入了哪些已定稿需求的新规则，如 R002")
     p.add_argument("--force", action="store_true")
     p = sp.add_parser("req", help="需求：new 新建 / list 列表 / merged 标记不用并入知识库 / practice 标成演练 / drop 作废 / restore 恢复")

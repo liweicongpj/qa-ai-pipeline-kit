@@ -501,7 +501,8 @@ def check_test_files(ws: Ws, files: list[Path]) -> tuple[list[str], list[str]]:
 
 def test_names(ws: Ws) -> str:
     names = []
-    for p in sorted(ws.auto.rglob("test_*.py")):
+    dirs = {ws.auto / t.get("tests", "tests") for t in ws.cfg.get("targets", {}).values()}
+    for p in sorted(x for d in dirs if d.exists() for x in d.rglob("test_*.py")):
         names += [f"{ws.rel(p)}::{m}" for m in re.findall(r"^\s*def (test_\w+)", read(p), re.M)]
     return "\n".join(f"- {n}" for n in names[:300]) or "（还没有用例）"
 
@@ -686,6 +687,9 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
     elif step == "tests-plan":
         if not (ws.auto / "用例清单.md").exists():
             probs.append("没写 autotest/用例清单.md")
+        elif not all(k in read(ws.auto / "用例清单.md") for k in ("对应测试点", "前置条件", "操作步骤", "预期结果")):
+            probs.append("用例清单要按格式写成给人审的表：| 用例编号 | 对应测试点 | 用例名称 | 前置条件（要准备的数据） | 操作步骤 | 预期结果 | 怎么测 |，"
+                         "技术细节放到最后“## 给写代码的技术说明”")
         elif v.get("req_dir") and (ws.root / v["req_dir"] / "最终测试点.md").exists():
             # 每条定稿测试点都要有着落：有用例，或者写明为什么不做接口用例（以前漏了 7 条，连清单里都没出现）
             plan = read(ws.auto / "用例清单.md")
