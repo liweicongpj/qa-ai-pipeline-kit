@@ -173,7 +173,9 @@ def build_triage_prompt(ws: Ws, lr: dict) -> tuple[str, str]:
         cand = [p for p in ws.auto.rglob("*.py") if p.stem == f.split(".")[-1]]
         tests_src += [f"===== {ws.rel(p)} =====\n{read(p)[:20000]}" for p in cand[:1]]
     risks = ws.wiki / "risks" / "风险清单.md"
-    failed = "\n".join(f"- {x}" for x in lr["failed"]) or "（没有）"
+    from .autotest import run_failures  # noqa: E402
+    kinds = {f["id"]: f"（框架按报错分的类：{f['kind']}；{f['first'][:150]}）" for f in run_failures(ws, lr)}
+    failed = "\n".join(f"- {x}{kinds.get(x, '')}" for x in lr["failed"]) or "（没有）"
     if xf:
         failed += ("\n\n### 标了预期失败（xfail）的用例（用例自己声明现在是错的，pytest 不算失败；要判断是不是缺陷、该不该登记）\n\n" +
                    "\n".join(f"- {y['id']}：{y['reason']}" for y in xf))

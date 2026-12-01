@@ -33,6 +33,7 @@ from .reqs import make_review, parse_points, pending_change
 from .prompts import PROMPTS, StepSkip, prompt_values
 from .gen import build_req_prompt, build_triage_prompt, log_call, usage_line, wiki_context
 from .ingest import redact_text
+from .autotest import FIXABLE
 from . import clarify
 
 GEN_DEFAULTS = {"retries": 2, "retry_wait": 5, "repair_rounds": 2, "max_tool_turns": 10, "tool_chars": 12000, "step_timeout": 1800}
@@ -54,7 +55,9 @@ STEPS = {
                   "deny": ["autotest/conftest.py"]},
     "api-doc": {"mode": "files", "title": "对照代码补全接口文档", "allow": lambda v: [f"{v['api_dir']}/接口补充_AI.md"]},
     "tests-plan": {"mode": "files", "title": "设计接口用例清单", "allow": ["autotest/用例清单.md", "autotest/组合因素.md"]},
-    "tests-write": {"mode": "files", "title": "写接口用例代码", "allow": lambda v: [f"{v['tests_dir']}/test_*.py", "autotest/invariants.py"]},
+    # 用例目录里的共用模块、测试自己的工具（造数据脚本、生成操作日志……）都能写；被测项目的代码不能改
+    "tests-write": {"mode": "files", "title": "写接口用例代码", "allow": lambda v: [f"{v['tests_dir']}/*.py", "autotest/invariants.py", "autotest/tools/*"]},
+    "tests-fix": {"mode": "files", "title": "按运行报错修接口用例", "allow": lambda v: [f"{v['tests_dir']}/*.py", "autotest/invariants.py", "autotest/tools/*"]},
 }
 assert set(STEPS) == set(PROMPTS)
 
@@ -315,7 +318,8 @@ def tool_runner(ws: Ws, limit: int, hide: str | None = None, page_limit: int = P
             if prompt and len(text.strip()) >= PROMPT_DUP_MIN and text.strip() in prompt:
                 return (f"{rel} 现在的全文已经原样放在提示词里了（找“{rel}”那一段，一字不差），不再重复给，直接用那份。" +
                         ("要加行、改行用“改表”块，只输出要加和要改的行，不用整份重写。" if rel in SHARED_TABLES else ""))
-            if rel.startswith("wiki/"):
+            # 知识页、用例代码整份给：改已有的用例文件要输出整个文件，只读到前一截就会把后面截掉（运行记录除外，很长）
+            if rel.startswith("wiki/") or (rel.startswith("autotest/") and not rel.startswith("autotest/runs/")):
                 return clip(text or "（空文件）", max(limit, page_limit))
         else:
             return f"没有这个工具：{name}"
@@ -514,12 +518,139 @@ def check_test_files(ws: Ws, files: list[Path]) -> tuple[list[str], list[str]]:
     return probs, notes
 
 
-def test_names(ws: Ws) -> str:
+def last_results(ws: Ws) -> dict[tuple[str, str], dict]:
+    """每个被测服务最近一次运行里各用例的结果，按（文件名去掉 .py, 函数名）查。"""
+    from .autotest import junit_results  # noqa: E402
+    res = {}
+    for tname in ws.cfg.get("targets", {}):
+        lr = next((x for x in reversed(ws.state["autotest"]["runs"]) if x.get("target", "default") == tname), None)
+        for r in junit_results(ws.root / lr["dir"] / "junit.xml") if lr else []:
+            mod, _, name = r["id"].partition("::")
+            res.setdefault((mod.split(".")[-1], name), {**r, "run": lr["dir"]})
+    return res
+
+
+def test_names(ws: Ws, with_status: bool = False) -> str:
+    """已有的用例。with_status：带上最近一次运行的结果——用例自己出错、跳过的不算已经测到了（以前出清单时把它们当“已覆盖、不重复写”，错的用例一直没人管）。"""
     names = []
+    last = last_results(ws) if with_status else {}
     dirs = {ws.auto / t.get("tests", "tests") for t in ws.cfg.get("targets", {}).values()}
     for p in sorted(x for d in dirs if d.exists() for x in d.rglob("test_*.py")):
-        names += [f"{ws.rel(p)}::{m}" for m in re.findall(r"^\s*def (test_\w+)", read(p), re.M)]
+        for m in re.findall(r"^\s*def (test_\w+)", read(p), re.M):
+            r = last.get((p.stem, m))
+            tag = ""
+            if r and r["status"] == "失败":
+                tag = (f"（上次运行：{r['kind']}，用例自己的问题，没测到；由 {qa_cmd()} gen tests-fix 修）" if r["kind"] in FIXABLE
+                       else f"（上次运行：{r['kind']}，等归因）")
+            elif r and r["status"] == "跳过":
+                tag = f"（上次运行：跳过，没测到——{r['first'][:80]}）"
+            elif r:
+                tag = f"（上次运行：{r['status']}）"
+            names.append(f"{ws.rel(p)}::{m}{tag}")
     return "\n".join(f"- {n}" for n in names[:300]) or "（还没有用例）"
+
+
+def shared_modules(files: list[Path]) -> list[Path]:
+    """被别的用例文件导入的本地模块（共用的造数据函数）。写用例的每一轮都要看到它们的全文，不然各写各的、用错函数。"""
+    import ast
+    stems = {p.stem: p for p in files}
+    used: set[Path] = set()
+    for p in files:
+        try:
+            tree = ast.parse(read(p))
+        except SyntaxError:
+            continue
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom):
+                names = [n.module or ""] + [a.name for a in n.names]
+            else:
+                continue
+            for nm in names:
+                s = (nm or "").split(".")[-1]
+                if s in stems and stems[s] != p:
+                    used.add(stems[s])
+    return sorted(used)
+
+
+def _signature(n) -> str:
+    import ast
+    deco = "".join(f"@{ast.unparse(d)[:120]}\n" for d in n.decorator_list)
+    head = f"{deco}def {n.name}({ast.unparse(n.args)})" + (f" -> {ast.unparse(n.returns)}" if n.returns else "")
+    doc = " ".join(x.strip() for x in (ast.get_docstring(n) or "").splitlines()[:6] if x.strip())
+    return head + (f"\n    \"\"\"{doc[:400]}\"\"\"" if doc else "")
+
+
+def code_outline(ws: Ws, files: list[Path], budget: int = 30000) -> str:
+    """Python 文件的函数清单：模块说明第一行、大写常量、函数和类的签名 + 文档字符串。
+    用例代码一多，整份放不下（以前单个文件只给前 12000 字，共用函数的后半截被截掉，后写的用例就用错了函数）；清单每个文件都能放全。"""
+    import ast
+    parts = []
+    for p in files:
+        src = read(p)
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            parts.append(f"===== {ws.rel(p)}（有语法错误，用 read_file 读全文） =====")
+            continue
+        lines = [f"===== {ws.rel(p)}（函数清单；全文 {len(src)} 字，要改这个文件先用 read_file 读全文，输出整个文件） ====="]
+        doc = ast.get_docstring(tree)
+        if doc:
+            lines.append(doc.strip().splitlines()[0])
+        for n in tree.body:
+            if isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.isupper() for t in n.targets):
+                lines.append(ast.unparse(n)[:200])
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines.append(_signature(n))
+            elif isinstance(n, ast.ClassDef):
+                cdoc = (ast.get_docstring(n) or "").strip().splitlines()[:1]
+                lines.append(f"class {n.name}:" + (f"  # {cdoc[0][:150]}" if cdoc else ""))
+                lines += ["  " + _signature(m).replace("\n", "\n  ") for m in n.body
+                          if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and (not m.name.startswith("_") or m.name == "__init__")]
+        parts.append("\n".join(lines))
+    return clip("\n\n".join(parts), budget) if parts else "（没有）"
+
+
+def assert_lines(src: str) -> dict[str, list[str]]:
+    """每个用例函数里的业务断言（消息以“前置”开头的复核不算）：函数名 → 断言条件的源码。"""
+    import ast
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return {}
+    res = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            items = []
+            for a in ast.walk(node):
+                if isinstance(a, ast.Assert):
+                    msg = ast.unparse(a.msg) if a.msg is not None else ""
+                    if not re.match(r"""^[fbrFBR]*['"][\s【\[（(“]*前置""", msg):
+                        items.append(ast.unparse(a.test))
+            res[node.name] = items
+    return res
+
+
+def assert_changes(old: str, new: str) -> list[str]:
+    """改已有用例时，哪些用例的业务断言变了（去掉了什么、加了什么）。不拦，列给人看：不许为了通过而改断言。"""
+    a, b = assert_lines(old), assert_lines(new)
+    res = []
+    for name, before in a.items():
+        if name not in b:
+            res.append(f"{name}：整个用例删了")
+            continue
+        gone = [x for x in before if x not in b[name]]
+        came = [x for x in b[name] if x not in before]
+        if gone or came:
+            res.append(f"{name}：" + "；".join([f"去掉 `{x[:150]}`" for x in gone[:3]] + [f"加了 `{x[:150]}`" for x in came[:3]]))
+    return res
+
+
+def clip_tail(text: str, n: int) -> str:
+    """报错只留最后一截：断言和出错的那几行在最后。"""
+    text = text.strip()
+    return text if len(text) <= n else "…（前面省略）\n" + text[-n:]
 
 
 def build_context(ws: Ws, step: str, v: dict) -> str:
@@ -623,14 +754,61 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
                 final = f"## 最终测试点\n\n{clip(read(ws.root / v['req_dir'] / '最终测试点.md'), 40000)}" + PART
             api = api_section(ws, v["target"], final or "接口")
             wiki, _ = wiki_context(ws, final or "接口", mods)
-            return final + PART.join([f"## 接口文档\n\n{api}", f"## 已有的用例\n\n{test_names(ws)}",
-                                      f"## 和其他模块共用的数值\n\n{coupling_text(ws, [m for m in ws.modules()])}", f"## 知识库\n\n{wiki}"])
-        existing = sorted(tdir.glob("test_*.py")) if tdir.exists() else []
-        api = api_section(ws, v["target"], plan or "接口")
-        return PART.join([f"## 确认后的用例清单\n\n{clip(read(ws.auto / '用例清单.md'), 40000) if (ws.auto / '用例清单.md').exists() else '（没有 autotest/用例清单.md：先做 tests-plan）'}",
-                            f"## 接口文档\n\n{api}", f"## autotest/conftest.py（框架提供的夹具）\n\n{clip(read(ws.auto / 'conftest.py'), 8000) if (ws.auto / 'conftest.py').exists() else '（没有）'}",
-                            f"## 现有的用例和不变量\n\n{file_section(ws, existing + [ws.auto / 'invariants.py'], 40000, 12000)}"])
+            return final + PART.join([f"## 接口文档\n\n{api}", f"## 已有的用例（带最近一次运行的结果）\n\n{test_names(ws, with_status=True)}",
+                                      f"## 和其他模块共用的数值（谁会改它：算预期时要算进去或避开）\n\n{coupling_text(ws, [m for m in ws.modules()])}",
+                                      f"## 知识库\n\n{wiki}"])
+        if step == "tests-write":
+            api = api_section(ws, v["target"], plan or "接口")
+            mods = [m for m in ws.modules() if m in plan]
+            wiki = wiki_for_tests(ws, plan[:4000] or "接口", mods, 25000)
+            return PART.join([f"## 确认后的用例清单\n\n{clip(plan, 40000) if plan else '（没有 autotest/用例清单.md：先做 tests-plan）'}",
+                              f"## 接口文档\n\n{api}", f"## autotest/conftest.py（框架提供的夹具）\n\n{clip(read(ws.auto / 'conftest.py'), 8000) if (ws.auto / 'conftest.py').exists() else '（没有）'}",
+                              tests_code_section(ws, tdir),
+                              f"## 和其他模块共用的数值（谁会改它：对账断言要把这些来源算进去或在造数据时避开）\n\n{coupling_text(ws, mods or ws.modules())}",
+                              f"## 知识库（和清单相关的页；规则、特殊情况、顺带发生的事都在这里查）\n\n{wiki}"])
+    if step == "tests-fix":
+        tdir = ws.root / v["tests_dir"]
+        items = v["fix_items"]
+        files = []
+        for it in items:
+            p = ws.auto / (it["id"].split("::")[0].replace(".", "/") + ".py")
+            if p.exists() and p not in files:
+                files.append(p)
+        errs = "\n\n".join(f"### {it['id']}（{it['kind']}）\n\n{it['first'][:300]}\n\n```\n{clip_tail(it['text'], 4000)}\n```" for it in items)
+        query = " ".join([it["first"][:200] for it in items] + [it["id"].split("::")[-1] for it in items])[:4000]
+        tri = ws.root / v["fix_run"] / "归因.md"
+        wiki = wiki_for_tests(ws, query, [], 15000)
+        parts = [f"## 要修的用例和报错（运行 {v['fix_run']}）\n\n{clip(errs, 50000)}",
+                 tests_code_section(ws, tdir, full=files)]
+        if tri.exists():
+            parts.append(f"## 这次运行的归因（人确认过；结论是“用例写错”的照它改）\n\n{clip(read(tri), 20000)}")
+        parts += [f"## 和其他模块共用的数值（谁会改它）\n\n{coupling_text(ws, ws.modules())}",
+                  f"## 接口文档（和报错相关的部分）\n\n{api_section(ws, v['target'], query, 30000)}",
+                  f"## 知识库（和报错相关的页）\n\n{wiki}"]
+        return PART.join(parts)
     return ""
+
+
+def wiki_for_tests(ws: Ws, query: str, modules: list[str], budget: int) -> str:
+    """写用例、修用例用的知识页：只放模块页（清单涉及的模块排前面，其余按相关度），按预算放，放不下的列目录。
+    不放整张耦合关系表和风险清单：耦合已经按“谁会改它”压成几行放在前面，整张表和风险清单加起来几万字，还重复。"""
+    from .gen import assemble_wiki, wiki_parts  # noqa: E402
+    from .wiki import COUPLING  # noqa: E402
+    parts = [(rel, text, False) for rel, text, _ in wiki_parts(ws, query, modules)
+             if rel not in ("index.md", COUPLING) and not rel.startswith("risks/")]
+    return assemble_wiki(parts, budget)[0]
+
+
+def tests_code_section(ws: Ws, tdir: Path, full: list[Path] | None = None) -> str:
+    """现有的用例代码：要改的文件、共用的造数据模块、不变量放全文；其余的只放函数清单（签名 + 文档字符串），每个文件都放得下。"""
+    files = sorted(tdir.glob("*.py")) if tdir.exists() else []
+    tools = sorted((ws.auto / "tools").rglob("*.py")) if (ws.auto / "tools").exists() else []
+    inv = [ws.auto / "invariants.py"] if (ws.auto / "invariants.py").exists() else []
+    whole = list(full or []) + [p for p in shared_modules(files) + inv if p not in (full or [])]
+    rest = [p for p in files + tools if p not in whole]
+    return (f"## 现有的用例代码\n\n### 全文（{'要修的用例所在的文件、' if full else ''}共用的造数据模块、不变量）\n\n"
+            f"{file_section(ws, whole, 120000, 60000) if whole else '（没有）'}\n\n"
+            f"### 其余文件的函数清单（签名和文档字符串：共用函数返回的是什么、会不会顺带改状态，看这里）\n\n{code_outline(ws, rest)}")
 
 
 # ───────────────────────── 收结果、检查 ─────────────────────────
@@ -797,19 +975,19 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
             if missing:
                 probs.append(f"这些定稿测试点在用例清单里没出现：{'、'.join(missing[:20])}。"
                              "每条要么有对应的用例（写上编号），要么写进清单里“## 不做接口用例的测试点”一节，说明原因（手工测、要改配置、看埋点后台……）")
-    if step in ("cfg-check", "tests-write"):
+    if step in ("cfg-check", "tests-write", "tests-fix"):
         for p in written:
             if p.suffix == ".py":
                 try:
                     py_compile.compile(str(p), doraise=True, cfile=str(ws.root / ".qa" / "pyc_check.pyc"))
                 except py_compile.PyCompileError as e:
                     probs.append(f"{ws.rel(p)} 有语法错误：{str(e.msg)[-600:]}")
-        if step == "tests-write":
+        if step in ("tests-write", "tests-fix"):
             p2, notes = check_test_files(ws, written)
             probs += p2
             for n in notes:
                 out("  提醒：" + n)
-        if step == "tests-write" and not probs:
+        if step in ("tests-write", "tests-fix") and not probs:
             r = run([sys.executable, "-m", "pytest", v["tests_dir"].split("/", 1)[1], "--collect-only", "-q", "-p", "no:cacheprovider"],
                     cwd=ws.auto, env=sub_env({"PYTHONDONTWRITEBYTECODE": "1", "QA_TARGET_URL": "http://127.0.0.1:9"}), timeout=300)
             if r.returncode not in (0, 5):  # 5 = 一个用例都没有
@@ -1190,7 +1368,22 @@ def after_step(ws: Ws, step: str, v: dict, ok: bool, written: list[Path], args) 
             out(f"已按 {ws.rel(fac)} 生成两两组合：autotest/组合因素_两两组合.md")
         out(f"用例清单：{'、'.join(rels)}。请人审清单，确认后运行 {qa_cmd()} gen tests-write{v.get('target_opt', '')}")
     elif step == "tests-write" and written:
-        out(f"写了：{'、'.join(rels)}。请人看断言，然后 {qa_cmd()} autotest run{v.get('target_opt', '')}（服务没在跑加 --start）")
+        out(f"写了：{'、'.join(rels)}。请人看断言，然后 {qa_cmd()} autotest run{v.get('target_opt', '')}（服务没在跑加 --start）。"
+            f"跑完用例自己出错（{'、'.join(FIXABLE)}）的，{qa_cmd()} gen tests-fix 让 AI 照报错修")
+    elif step == "tests-fix" and written:
+        out(f"改了：{'、'.join(rels)}。请人看改动（git diff），然后只重跑上次没过的：{qa_cmd()} autotest run --rerun{v.get('target_opt', '')}"
+            "（服务没在跑加 --start）")
+    if step in ("tests-write", "tests-fix") and written:
+        changed = []
+        for p in written:
+            old = (v.get("_old_src") or {}).get(str(p))
+            if old is not None and p.exists():
+                changed += [f"{ws.rel(p)} {x}" for x in assert_changes(old, read(p))]
+        if changed:
+            out(f"⚠️ 这次改了已有用例的业务断言（{len(changed)} 个用例），请人逐条看该不该改——不许为了让用例通过去改断言；"
+                "期望写错了才改，依据要写在说明或注释里：")
+            for c in changed[:30]:
+                out("  · " + c)
 
 
 def wiki_build_rest(ws: Ws, args) -> int:
@@ -1295,6 +1488,11 @@ def run_one(ws: Ws, step: str, args) -> int:
         out(str(e))
         return e.code
     models = pick_models(ws, getattr(args, "model", None), step)
+    if step in ("tests-write", "tests-fix"):  # 记下改之前的用例代码：改了已有用例的业务断言要列给人看
+        roots = [ws.root / v["tests_dir"], ws.auto / "tools"]
+        v["_old_src"] = {str(p): read(p) for d in roots if d.exists() for p in d.rglob("*.py")}
+        if (ws.auto / "invariants.py").exists():
+            v["_old_src"][str(ws.auto / "invariants.py")] = read(ws.auto / "invariants.py")
     out(f"直接调模型：{STEPS[step]['title']}" + (f"（{v['req']}）" if v.get("req") else "") + f"，模型 {'、'.join(n for n, _ in models)}……")
     ok, written, probs = run_step(ws, step, v, models, args)
     more = 0

@@ -1,6 +1,7 @@
 """交给 AI 的任务说明：按步骤填好变量打印出来；回流、归因要用的清单。"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import qa_index
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
 
 PROMPTS = ("wiki-build", "wiki-update", "wiki-merge", "wiki-lint", "clarify", "testpoints", "req-change", "cfg-check", "api-doc", "tests-plan", "tests-write",
-           "triage", "feedback")
+           "tests-fix", "triage", "feedback")
 
 
 def req_values(ws: Ws, rid: str) -> dict:
@@ -83,6 +84,41 @@ def triage_note(ws: Ws, run: dict) -> str:
         return ""
     return ("注意：这些失败之后又跑通了（" + "、".join(x.split("::")[-1] for x in passed) +
             "）。要说明中间改了什么：是用例写错改对了，还是服务修好了；如果是改了断言，写清为什么原来的预期不对、依据哪条规则。")
+
+
+def triage_wrong(text: str) -> set[str]:
+    """归因.md 里结论是“用例（或断言）写错”的用例函数名。归因按“每个失败一节”写：这一节的标题或正文里有函数名，
+    “结论”那一行冒号后面以“用例 / 断言”开头、说它写错了。人审归因时可以直接改结论。"""
+    names: set[str] = set()
+    for sec in re.split(r"\n(?=#{2,4}\s)", "\n" + text):
+        for line in re.findall(r"^[\s>*_\-]*结论[^\n]*", sec, re.M):
+            val = re.split(r"[：:]", line, 1)[1] if re.search(r"[：:]", line) else ""
+            val = val.strip(" *_`")
+            if re.match(r"(用例|断言)", val) and re.search(r"写错|错了|有误|不对", val[:16]):
+                names |= set(re.findall(r"\btest_\w+", sec))
+    return names
+
+
+def last_target_run(ws: Ws, tname: str) -> dict | None:
+    return next((x for x in reversed(ws.state["autotest"]["runs"]) if x.get("target", "default") == tname), None)
+
+
+def fix_items(ws: Ws, tname: str) -> tuple[dict | None, list[dict]]:
+    """gen tests-fix 要修的：这个被测服务最近一次运行里用例自己的问题（用例代码错、前置没造出来），
+    加上归因里确认“用例写错”的。断言没过、还没归因的不在里面：那可能是缺陷，要先归因、人确认。"""
+    from .autotest import FIXABLE, run_failures  # noqa: E402
+    lr = last_target_run(ws, tname)
+    if not lr:
+        return None, []
+    tri = ws.root / lr["dir"] / "归因.md"
+    wrong = triage_wrong(read(tri)) if tri.exists() else set()
+    items = []
+    for f in run_failures(ws, lr):
+        if f["kind"] in FIXABLE:
+            items.append(f)
+        elif f["id"].split("::")[-1] in wrong:
+            items.append({**f, "kind": f"归因确认用例写错（原分类：{f['kind']}）"})
+    return lr, items
 
 
 class StepSkip(Exception):
@@ -153,7 +189,7 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
             v["cfg_changed"] = changed
             v["cfg_note"] = ((f"改过的配置表：{'、'.join(changed)}。" if changed else "") +
                              (f"最终测试点里还有 {m.get('cfg_pending')} 处“待配表”。" if m.get("cfg_pending") else "")) or "（框架没发现变化，按需要核对）"
-    if name in ("tests-plan", "tests-write", "api-doc"):
+    if name in ("tests-plan", "tests-write", "tests-fix", "api-doc"):
         tname, t = ws.target(getattr(args, "target", None))
         v.update({"target": tname, "api_dir": f"autotest/{t['api']}", "tests_dir": f"autotest/{t['tests']}",
                   "req_example": f"{v['req']}-T03" if v.get("req") else "R001-T03",
@@ -169,6 +205,19 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
             v["api_note"] = (f"注意：{v['api_dir']}/ 里还没有接口文档（开发还没做完）。先按需求和最终测试点设计：接口相关的步骤写“等接口”，"
                              "写代码时给这些用例加 @pytest.mark.skip(reason=\"等接口\")，只写好数据准备和断言思路；"
                              f"接口文档到了（{qa_cmd()} ingest <接口文档> --api{v['target_opt']}）status 会提醒补全。")
+        if name == "tests-fix":
+            lr, items = fix_items(ws, tname)
+            if not lr:
+                raise StepSkip(f"{tname} 还没跑过用例：先 {qa_cmd()} autotest run{v['target_opt']}")
+            if not items:
+                from .autotest import run_failures  # noqa: E402
+                left = run_failures(ws, lr)
+                raise StepSkip(f"最近一次运行（{lr['dir']}）没有要修的用例：" +
+                               ("没通过的都是断言没过、不变量被破坏或环境问题，可能是缺陷，先归因（"
+                                f"{qa_cmd()} prompt triage / gen triage），人确认是用例写错的（归因.md 里结论写“用例写错”）再修。" if left
+                                else "全都通过了。"), 0 if not left else 1)
+            v.update({"fix_run": lr["dir"], "fix_items": items,
+                      "fix_list": "\n".join(f"- {f['id']}（{f['kind']}）：{f['first'][:200]}" for f in items)})
     if name == "wiki-update":
         ch = raw_changes(ws)
         if not ch["built"]:
@@ -229,7 +278,9 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
         lr = triage_target(ws, run)
         if not lr or not (lr["failed"] or lr.get("xfailed")):
             raise StepSkip("没有要归因的失败（每次有失败的运行都写过 归因.md 了）。" if not run else f"找不到有失败的运行：{run}", 0)
-        v.update({"run_dir": lr["dir"], "failed": "\n".join(f"- {x}" for x in lr["failed"]), "target": lr.get("target", "default"),
+        from .autotest import run_failures  # noqa: E402
+        kinds = {f["id"]: f"（框架按报错分的类：{f['kind']}）" for f in run_failures(ws, lr)}
+        v.update({"run_dir": lr["dir"], "failed": "\n".join(f"- {x}{kinds.get(x, '')}" for x in lr["failed"]), "target": lr.get("target", "default"),
                   "note": triage_note(ws, lr), "run": lr})
     if name == "feedback":
         items, ids = feedback_items(ws)

@@ -15,6 +15,7 @@ from .reqs import cfg_reminders, change_reminders, defect_info, parse_points, re
 from .prompts import feedback_items, triage_note, untriaged_runs
 from .access import exec_status
 from .regress import regress_file, regress_status
+from .autotest import FIXABLE, TESTABILITY, run_failures
 
 
 ONBOARD = [
@@ -176,8 +177,17 @@ def daily(ws: Ws) -> list[str]:
                             f"，上次运行后{changed}改过了：功能可能做好了，全部用例重跑一遍（改动可能把原来好的弄坏）→ {qa_cmd()} autotest run" +
                             ("" if tname == "default" else f" --target {tname}") + "（也可以挂到提交钩子上自动跑）")
         if lr:
+            opt = "" if tname == "default" else f" --target {tname}"
             if tests and max(p.stat().st_mtime for p in tests) > datetime.fromisoformat(lr["time"]).timestamp():
-                todo.append(f"{tname} 的用例在上次运行后改过，重跑 → {qa_cmd()} autotest run" + ("" if tname == "default" else f" --target {tname}"))
+                todo.append(f"{tname} 的用例在上次运行后改过，重跑 → {qa_cmd()} autotest run" + opt)
+            else:
+                own = [f for f in run_failures(ws, lr) if f["kind"] in FIXABLE]
+                if own:
+                    todo.append(f"{tname} 上次运行有 {len(own)} 个用例是自己的问题（{'、'.join(sorted({f['kind'] for f in own}))}），这部分没测到"
+                                f" → {qa_cmd()} gen tests-fix{opt}（工作区里的 AI 用 {qa_cmd()} prompt tests-fix{opt}）")
+    if (ws.auto / TESTABILITY).exists():
+        n = sum(1 for x in read(ws.auto / TESTABILITY).splitlines() if x.startswith("| ") and not x.startswith("| 缺什么"))
+        todo.append(f"有 {n} 类用例因为缺接口、缺工具、造不出数据跳过了，没测到：autotest/{TESTABILITY}（人决定提给开发，还是让 AI 在 autotest/tools/ 补工具）")
     return todo
 
 

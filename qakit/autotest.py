@@ -90,6 +90,74 @@ class Target:
             self.log.close()
 
 
+# 没通过的用例按原因分几类：只看报错的类型和断言消息，不认具体项目
+CODE_ERR, SETUP, ASSERT, INVAR, ENV = "用例代码错", "前置没造出来", "断言没过", "不变量被破坏", "环境问题"
+FIXABLE = (CODE_ERR, SETUP)  # 用例自己的问题：照报错修（gen tests-fix），不用先归因
+KIND_HINT = {
+    ENV: "连不上被测服务、超时：看服务在不在跑、地址对不对，好了以后重跑",
+    CODE_ERR: "用例自己的代码出错（读错字段、调错函数、变量名写错、夹具出错……），不是被测服务的问题",
+    SETUP: "用例造数据没造出来（断言消息以“前置”开头的复核没过）：造数据的办法不对，或造好以后被别的调用改掉了",
+    ASSERT: "业务断言没过：可能是缺陷、功能还没做，也可能是期望写错了，要先归因、人确认",
+    INVAR: "每个用例结束后查的不变量（资产守恒之类）被破坏：要归因",
+}
+_ENV_RE = re.compile(r"ConnectError|ConnectTimeout|ReadTimeout|WriteTimeout|PoolTimeout|RemoteProtocolError|ConnectionRefused|ConnectionReset|"
+                     r"Connection refused|actively refused|积极拒绝|NewConnectionError|Max retries exceeded")
+
+
+def failure_kind(tc: ET.Element) -> tuple[str, str]:
+    """一个没通过的用例（junit 里的 testcase）属于哪一类，和报错的第一句。
+    - 断言消息以“前置”开头（造完数据、执行被测操作前的复核）→ 前置没造出来
+    - 别的断言（AssertionError、裸 assert、pytest.fail）→ 断言没过
+    - conftest 在用例结束后查不变量报的 → 不变量被破坏
+    - 连不上服务、超时 → 环境问题
+    - 其余 Python 报错（KeyError、TypeError、AttributeError、夹具出错……）→ 用例代码错"""
+    node = tc.find("failure")
+    if node is None:
+        node = tc.find("error")
+    if node is None:
+        return "", ""
+    msg = (node.get("message") or "").strip()
+    text = node.text or ""
+    first = (msg.splitlines() or [""])[0] or ((text.strip().splitlines() or [""])[-1])
+    if "不变量被破坏" in msg + text:
+        return INVAR, first
+    m = re.match(r"(?:[\w]+\.)*(\w+)(?::|\s|$)", msg)
+    exc = m.group(1) if m else ""
+    if exc == "AssertionError" or msg.startswith("assert ") or exc == "Failed":
+        body = re.sub(r"^(AssertionError|Failed):\s*", "", msg)
+        return (SETUP if re.match(r"[\s【\[（(“\"']*前置", body) else ASSERT), first
+    if _ENV_RE.search(msg) or _ENV_RE.search(text[-3000:]):
+        return ENV, first
+    return CODE_ERR, first
+
+
+def junit_results(junit: Path) -> list[dict]:
+    """junit 里每个用例的结果：id（tests.test_x::test_y）、status（通过 / 失败 / 跳过 / 预期失败 / 等实现的做好了）、
+    kind（失败的分类）、first（报错或跳过原因的第一句）、text（完整报错）。以前没分类的运行也能按它重新分。"""
+    res = []
+    if not junit.exists():
+        return res
+    for tc in ET.parse(junit).getroot().iter("testcase"):
+        tid = f"{tc.get('classname')}::{tc.get('name')}"
+        fail, err, sk = tc.find("failure"), tc.find("error"), tc.find("skipped")
+        r = {"id": tid, "status": "通过", "kind": "", "first": "", "text": ""}
+        if fail is not None and "XPASS(strict)" in (fail.get("message") or "") + (fail.text or ""):
+            r["status"] = "等实现的做好了"
+        elif fail is not None or err is not None:
+            r["kind"], r["first"] = failure_kind(tc)
+            r.update(status="失败", text=(fail if fail is not None else err).text or "")
+        elif sk is not None:
+            r["status"] = "预期失败" if sk.get("type") == "pytest.xfail" else "跳过"
+            r["first"] = re.sub(r"^Skipped:\s*", "", (sk.get("message") or "").strip())
+        res.append(r)
+    return res
+
+
+def run_failures(ws: Ws, run: dict) -> list[dict]:
+    """某次运行没通过的用例（带分类和完整报错）。"""
+    return [r for r in junit_results(ws.root / run["dir"] / "junit.xml") if r["status"] == "失败"]
+
+
 def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, nodes: list[str] | None = None) -> dict:
     tests_dir = ws.auto / t["tests"]
     cmd = [sys.executable, "-m", "pytest", *(nodes or [str(tests_dir)]), "-q", "-p", "no:cacheprovider", "--rootdir", str(ws.auto), "--junitxml", str(junit)]
@@ -100,7 +168,8 @@ def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, node
     # 不写编译缓存：Python 只按“文件大小 + 修改时间（精确到秒）”判断缓存过没过期，
     # 一秒内改了用例或不变量、长度又刚好没变，就会跑到旧代码
     r = run(cmd, cwd=ws.auto, env=sub_env({"QA_TARGET_URL": t["base_url"], "QA_TARGET": tname, "PYTHONDONTWRITEBYTECODE": "1"}), timeout=3600)
-    res = {"exit": r.returncode, "tests": [], "failed": [], "xfailed": [], "xpassed": [], "skipped": [], "output": (r.stdout or "") + (r.stderr or "")}
+    res = {"exit": r.returncode, "tests": [], "failed": [], "kinds": {}, "xfailed": [], "xpassed": [], "skipped": [],
+           "output": (r.stdout or "") + (r.stderr or "")}
     if junit.exists():
         for tc in ET.parse(junit).getroot().iter("testcase"):
             tid = f"{tc.get('classname')}::{tc.get('name')}"
@@ -112,6 +181,7 @@ def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, node
                 res["xpassed"].append({"id": tid, "reason": re.sub(r"^\[XPASS\(strict\)\]\s*", "", (fail.get("message") or "").strip())[:300]})
             elif fail is not None or tc.find("error") is not None:
                 res["failed"].append(tid)
+                res["kinds"][tid] = failure_kind(tc)[0]
             elif sk is not None and sk.get("type") == "pytest.xfail":
                 # 标了 xfail 的用例失败了：pytest 不算失败，但它多半就是一个缺陷（用例自己说的“已知缺陷”）。单独列出来，归因时一起看
                 res["xfailed"].append({"id": tid, "reason": (sk.get("message") or "").strip()[:300]})
@@ -148,10 +218,8 @@ def result_detail(ws: Ws, t: dict, junit: Path, st: str) -> str:
             if fail is not None and "XPASS(strict)" in (fail.get("message") or "") + (fail.text or ""):
                 res, why = "等实现的做好了", "去掉 xfail 标记、关缺陷"
             elif fail is not None or err is not None:
-                node = fail if fail is not None else err
-                res = "失败" if fail is not None else "出错"
-                why = (node.get("message") or (node.text or "").strip().splitlines()[-1:] or [""])
-                why = why if isinstance(why, str) else why[0]
+                kind, why = failure_kind(tc)
+                res = f"失败（{kind}）"
             elif sk is not None and sk.get("type") == "pytest.xfail":
                 res, why = "预期失败（等实现）", sk.get("message") or ""
             elif sk is not None:
@@ -163,12 +231,44 @@ def result_detail(ws: Ws, t: dict, junit: Path, st: str) -> str:
             pts = "、".join(dict.fromkeys(re.findall(r"R\d{3,}-T\d+", doc))) or "（没写）"
             name = re.sub(r"R\d{3,}-T\d+", "", doc).strip(" 　、,，") or tc.get("name")
             cell = lambda s: str(s).replace("|", "/").replace("\n", " ").strip()[:200]
-            rows.append((0 if res in ("失败", "出错") else 1 if res.startswith("等实现") else 2 if res.startswith("预期") else 3 if res.startswith("跳过") else 4,
+            rows.append((0 if res.startswith("失败") else 1 if res.startswith("等实现") else 2 if res.startswith("预期") else 3 if res.startswith("跳过") else 4,
                          f"| {cell(name)} | {pts} | {res} | {cell(why)} | {cell(tc.get('name'))} |"))
     head = [f"# 结果明细：运行 {st}", "", "　".join(f"{k} {n} 个" for k, n in cnt.items()) or "没有结果", "",
-            "失败的排在最前面。“原因”是断言或报错的第一句；要看完整报错打开同目录的 pytest输出.txt，按用例函数名搜。", "",
+            "失败的排在最前面，括号里是框架按报错分的类："
+            f"{CODE_ERR}、{SETUP}是用例自己的问题（{qa_cmd()} gen tests-fix 让 AI 照报错修）；{ASSERT}、{INVAR}要先归因；{ENV}先看服务。"
+            "“原因”是断言或报错的第一句；要看完整报错打开同目录的 pytest输出.txt，按用例函数名搜。", "",
             "| 用例 | 对应测试点 | 结果 | 原因 | 用例函数 |", "|---|---|---|---|---|"]
     return "\n".join(head + [r for _, r in sorted(rows, key=lambda x: x[0])]) + "\n"
+
+
+TESTABILITY = "可测性需求.md"
+
+
+def write_testability(ws: Ws) -> None:
+    """跳过的用例缺什么，汇总成一份清单（每个被测服务按最近一次完整运行）：要开发加调试接口、要测试补工具、造不出数据……
+    写用例的 AI 自己补不了这些（不能改被测项目），以前只能写在跳过原因里、没人收。都解决了就删掉这份清单。"""
+    rows = []
+    for tname in ws.cfg.get("targets", {}):
+        lr = next((x for x in reversed(ws.state["autotest"]["runs"])
+                   if x.get("target", "default") == tname and not x.get("rerun") and not x.get("k")), None)
+        groups: dict[str, list[str]] = {}
+        for x in (lr or {}).get("skips") or []:
+            why = re.sub(r"^Skipped:\s*", "", x.get("reason") or "").strip() or "（没写原因）"
+            groups.setdefault(why, []).append(x["id"].split("::")[-1])
+        rows += [f"| {why.replace('|', '/')[:300]} | {'、'.join(ids[:8])}{'…' if len(ids) > 8 else ''} | {tname} | {lr['dir']} |"
+                 for why, ids in sorted(groups.items(), key=lambda kv: -len(kv[1]))]
+    p = ws.auto / TESTABILITY
+    if not rows:
+        if p.exists():
+            p.unlink()
+        return
+    write(p, "# 可测性需求：这些用例没测到，缺什么\n\n"
+             "框架按每个被测服务最近一次完整运行的跳过原因汇总（每次运行后重写）。写用例的 AI 不能改被测项目，"
+             "缺调试接口、缺固定随机结果的办法、缺造数据工具的，只能先跳过；要测到就得有人补：\n\n"
+             "- 被测项目要加的（调试接口、开关、能固定的随机种子）→ 提给开发\n"
+             "- 测试自己能做的工具（造数据脚本、生成操作日志之类）→ 可以让 AI 写在 autotest/tools/ 下\n"
+             "- 本来就该在逻辑层 / 单元测试里测的 → 交给开发的单元测试\n\n"
+             "| 缺什么（用例写的跳过原因） | 用例 | 被测服务 | 哪次运行 |\n|---|---|---|---|\n" + "\n".join(rows) + "\n")
 
 
 def node_path(ws: Ws, tid: str) -> str:
@@ -235,6 +335,7 @@ def cmd_autotest(args) -> int:
         if any(p.stat().st_mtime > prev_t for p in tests) or ((ws.auto / "invariants.py").exists() and (ws.auto / "invariants.py").stat().st_mtime > prev_t):
             untriaged_fix = fixed
     summary = {"time": now_iso(), "target": tname, "dir": ws.rel(run_dir), "total": len(res["tests"]), "failed": sorted(failed),
+               "kinds": res["kinds"], "skips": res["skipped"][:200],
                "new_failed": sorted(failed - prev_failed), "fixed": fixed, "untriaged_fix": untriaged_fix,
                "xfailed": res["xfailed"], "xpassed": res["xpassed"], "skipped": len(res["skipped"]), "rerun": bool(nodes),
                "seconds": round(time.monotonic() - t0, 1), "k": args.k}
@@ -252,7 +353,11 @@ def cmd_autotest(args) -> int:
         lines += [f"⚠️ 上次失败的 {len(untriaged_fix)} 个用例，改了用例以后才通过，上次的失败却没写归因（{prev['dir']}/归因.md）。"
                   f"请补上：为什么失败、改了什么、原来的预期为什么不对 → {qa_cmd()} prompt triage", ""]
     if failed:
-        lines += ["## 失败的用例", ""] + [f"- {x}" + ("（新）" if x in summary["new_failed"] else "") for x in sorted(failed)] + [""]
+        lines += ["## 失败的用例（框架按报错分了类）", ""]
+        for kind in (ENV, CODE_ERR, SETUP, ASSERT, INVAR):
+            ids = sorted(x for x in failed if res["kinds"].get(x) == kind)
+            if ids:
+                lines += [f"### {kind} {len(ids)} 个：{KIND_HINT[kind]}", ""] + [f"- {x}" + ("（新）" if x in summary["new_failed"] else "") for x in ids] + [""]
     if xp:
         lines += ["## 等实现的用例现在通过了：功能做好了", "",
                   f"去掉这些用例的 xfail 标记；对应的缺陷可以验证关闭。之后照常 {qa_cmd()} autotest run。", ""]
@@ -273,12 +378,22 @@ def cmd_autotest(args) -> int:
     if summary["total"] == 0:
         lines += ["没跑出任何用例，看 pytest输出.txt。", ""]
     lines.append(f"逐条结果（每个用例对应哪条测试点、通过没有、没通过的原因）：{ws.rel(run_dir / '结果明细.md')}")
+    if sk:
+        lines.append(f"跳过的用例缺什么（要开发或测试补的接口、工具、造数据办法）汇总在 {ws.rel(ws.auto / TESTABILITY)}，人决定提给谁。")
     write(run_dir / "摘要.md", "\n".join(lines))
     write(run_dir / "结果明细.md", result_detail(ws, t, run_dir / "junit.xml", st))
+    write_testability(ws)
     out("\n".join(lines[2:]).strip())
     out("")
-    if failed or xf:
-        out(f"下一步：归因（工作区里的 AI 用 {qa_cmd()} prompt triage，或直接调模型 {qa_cmd()} gen triage --model <模型>），人确认后，真缺陷用 {qa_cmd()} defect new 登记。")
+    own = [x for x in failed if res["kinds"].get(x) in FIXABLE]
+    if own:
+        out(f"下一步：{len(own)} 个是用例自己的问题（{CODE_ERR}、{SETUP}），先让 AI 照报错修：{qa_cmd()} gen tests-fix{'' if tname == 'default' else ' --target ' + tname}"
+            f"（工作区里的 AI 用 {qa_cmd()} prompt tests-fix），修完 {qa_cmd()} autotest run --rerun 只重跑上次没过的。")
+    if any(res["kinds"].get(x) == ENV for x in failed):
+        out(f"有 {ENV}：先确认被测服务在跑、地址对，再重跑。")
+    if [x for x in failed if res["kinds"].get(x) in (ASSERT, INVAR)] or xf:
+        out(f"{'其余的' if own else '下一步：'}归因（工作区里的 AI 用 {qa_cmd()} prompt triage，或直接调模型 {qa_cmd()} gen triage --model <模型>），"
+            f"人确认后，真缺陷用 {qa_cmd()} defect new 登记；确认是用例写错的，{qa_cmd()} gen tests-fix 会按归因结论改。")
     out(f"明细：{run_dir}")
     git_commit(ws, f"接口自动化：{tname} 运行 {st}，用例 {summary['total']} 个，失败 {len(failed)} 个")
     run_hook(ws, "after_autotest", {"QA_RUN_DIR": str(run_dir), "QA_FAILED": len(failed), "QA_TOTAL": summary["total"]})

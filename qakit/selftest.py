@@ -74,7 +74,8 @@ def cmd_selftest(args) -> int:
         detail = ""
         try:
             r = fn()
-            ok = r in (None, 0, True)
+            # 不能写成 r in (None, 0, True)：Python 里 False == 0，返回 False 的步骤会被当成通过（以前样例用例全失败了自检还打勾）
+            ok = r is None or r is True or (type(r) is int and r == 0)
         except Exception as e:  # noqa: BLE001
             ok = False
             frames = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith(("qa.py", "qa_index.py", "qa_models.py"))]
@@ -91,9 +92,14 @@ def cmd_selftest(args) -> int:
     ns = lambda **kw: argparse.Namespace(ws=str(root), **kw)
     out("在临时文件夹里用示例项目走一遍：")
     step("建工作区（示例）", lambda: cmd_init(argparse.Namespace(dir=str(root), name=None, example=True, force=False, no_register=True)))
-    cfg = json.loads(read(root / CONFIG))  # 自检换一个不常用的端口，免得和正在跑的服务撞上；配两个假模型
+    # 示例服务用一个现在空着的端口：写死的端口上可能正好有别的服务（健康检查把 404 也当成“在跑”，样例用例就打到别人的服务上去了）
+    import socket  # noqa: E402
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    cfg = json.loads(read(root / CONFIG))  # 配两个假模型
     t = cfg["targets"]["default"]
-    t["base_url"], t["start_cmd"] = "http://127.0.0.1:8790", t["start_cmd"].replace("--port 8000", "--port 8790")
+    t["base_url"], t["start_cmd"] = f"http://127.0.0.1:{port}", t["start_cmd"].replace("--port 8000", f"--port {port}")
     cfg["models"] = {"假模型甲": {"provider": "mock", "seed": "甲", "price_in": 1.0, "price_out": 5.0}, "假模型乙": {"provider": "mock", "seed": "乙"}}
     cfg["stage_models"] = {"testpoints": "假模型甲", "triage": "假模型乙"}
     write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
@@ -366,14 +372,23 @@ def cmd_selftest(args) -> int:
             bug = idx.search("本金没有清零", ("defect",), k=1)
         finally:
             idx.close()
-        ok = (doc_hit and "翻倍规则" in doc_hit[0]["title"] and rows and rows[0][1][2] == "38000"
-              and bug and "本金" in bug[0]["title"] and ".qa/index.sqlite" in read(root / ".gitignore"))
+        # 每项单独断言、写清查到了什么：以前整串 and 返回 False，不知道是哪一项没过
+        assert doc_hit and "翻倍规则" in doc_hit[0]["title"], f"检索文档：{doc_hit[:1]}"
+        assert rows and rows[0][1][2] == "38000", f"精确查表：{rows[:2]}"
+        assert bug and "本金" in bug[0]["title"], f"查缺陷：{bug[:1]}"
+        assert ".qa/index.sqlite" in read(root / ".gitignore"), "索引文件要在 .gitignore 里"
         time.sleep(1.1)
         d.add_paragraph("新增：领取冷却 10 秒。")
         d.save(doc)
         stale = index_pending(w)
+        assert stale and len(stale["changed"]) == 1, f"改文件后提示重建：{stale}"
         ctx = retrieved_context(w, "营业款翻倍")
-        return bool(ok) and len(stale["changed"]) == 1 and "翻倍规则" in ctx and "装备" in ctx
+        assert "翻倍规则" in ctx, f"生成时带上检索内容：{ctx[:250]}"
+        # 配置表要用和它相关的说法查：“营业款翻倍”和装备表无关，同一步后面又加了 economy.json 的几张表，前 5 张轮不到它
+        ctx = retrieved_context(w, "龙骨巨物竿 价格")
+        tables_part = ctx[ctx.find("### 可能相关的配置表"):] if "### 可能相关的配置表" in ctx else "（没有配置表这一节）"
+        assert "装备" in tables_part, f"生成时带上相关配置表：{tables_part[:250]}"
+        return True
     step("大批资料：Word / Excel / 禅道 CSV 建索引 → 检索、精确查表、查缺陷 → 改文件后提示重建 → 生成时带上检索内容", corpus_flow)
 
     def idx_ok_json(w: Ws) -> bool:
@@ -635,6 +650,45 @@ def cmd_selftest(args) -> int:
         write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
         return True
     step("每一步都能直接调模型：越权写文件被拦、检查不过让模型改、查资料、出错重试换模型、出测试点后自动出审核表并触发钩子", direct_flow)
+
+    def fix_flow():
+        t = root / "autotest" / "tests" / "test_zz_kinds.py"
+        skip = '@pytest.mark.skip(reason="等接口：需要能固定随机结果")\ndef test_zz_skip(base_url):\n    """TC-94 靠随机"""\n'
+        write(t, 'import pytest\n\n\ndef test_zz_code(base_url):\n    """TC-91 读错一层"""\n    d = {"state": {"gold": 1}}\n    assert d["gold"] == 1\n\n\n'
+                 'def test_zz_setup(base_url):\n    """TC-92 前置没造出来"""\n    assert False, "前置：造好的数据被读档顺带清掉了"\n\n\n'
+                 'def test_zz_biz(base_url):\n    """TC-93 期望写错"""\n    assert 1 + 1 == 3, "金币应该 +3"\n\n\n' + skip)
+        cmd_autotest(ns(action="run", start=True, k=None, target=None))
+        w = Ws(root)
+        lr = last_run(w)
+        kinds = {k.split("::")[-1]: v for k, v in lr["kinds"].items()}
+        assert kinds == {"test_zz_code": "用例代码错", "test_zz_setup": "前置没造出来", "test_zz_biz": "断言没过"}, kinds
+        assert "失败（用例代码错）" in read(root / lr["dir"] / "结果明细.md")
+        assert "需要能固定随机结果" in read(root / "autotest" / "可测性需求.md")
+        todo = " ".join(daily(w))
+        assert "gen tests-fix" in todo and "可测性需求" in todo, todo
+        _, txt = quiet(lambda: cmd_prompt(ns(name="tests-fix", req=None, target=None, force=False)))
+        assert "test_zz_code" in txt and "test_zz_setup" in txt and "test_zz_biz" not in txt, txt  # 断言没过的先归因
+        write(root / lr["dir"] / "归因.md", "## test_zz_biz\n\n结论：用例写错（1 + 1 应该等于 2）\n\n## test_zz_code\n\n结论：用例写错，读错了一层\n")
+        fixed = ('import pytest\n\n\ndef test_zz_code(base_url):\n    """TC-91 读错一层"""\n    d = {"state": {"gold": 1}}\n    assert d["state"]["gold"] == 1\n\n\n'
+                 'def test_zz_setup(base_url):\n    """TC-92 前置没造出来"""\n    made = True\n    assert made, "前置：造好的数据还在"\n\n\n'
+                 'def test_zz_biz(base_url):\n    """TC-93 期望写错"""\n    assert 1 + 1 == 2, "金币应该 +2"\n\n\n' + skip)
+        cfg = json.loads(read(root / CONFIG))
+        cfg["models"]["修用例"] = {"provider": "mock", "seed": "修",
+                                  "replies": {"tests-fix": [f"===== 文件：autotest/tests/test_zz_kinds.py =====\n{fixed}===== 文件结束 =====\n\n"
+                                                            "## 给人看的说明\ntest_zz_code｜读错一层｜改成 state 下面\n"]}}
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        r, txt = quiet(lambda: cmd_gen(ns(what="tests-fix", model="修用例", req=None, run=None, target=None, module=None, review=False,
+                                          no_tools=False, force=False)))
+        assert r == 0 and read(t) == fixed, txt
+        # 改了已有用例的业务断言要列给人看（“前置”复核不算）
+        assert "改了已有用例的业务断言（2 个用例）" in txt and "test_zz_biz" in txt and "test_zz_setup：" not in txt, txt
+        cmd_autotest(ns(action="run", start=True, k=None, target=None, rerun=True))
+        ok = not last_run(Ws(root))["failed"]
+        t.unlink()
+        (root / "autotest" / "可测性需求.md").unlink()
+        return ok
+    step("跑完按报错分类（用例代码错 / 前置没造出来 / 断言没过），跳过的汇总成可测性需求；用例自己的问题和归因确认写错的由 gen tests-fix 修，"
+         "改了业务断言列给人看，重跑通过", fix_flow)
 
     def parallel_flow():
         w = Ws(root)
