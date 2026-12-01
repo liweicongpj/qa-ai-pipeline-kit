@@ -12,7 +12,7 @@ from .ingest import raw_changes
 from .corpus import corpus_changes, index_pending
 from .wiki import CATALOG, coupling_gaps, module_catalog, normalize_modules, unmerged_reqs, wiki_check
 from .reqs import cfg_reminders, change_reminders, defect_info, parse_points, req_rows
-from .prompts import feedback_items, triage_note, untriaged_runs
+from .prompts import feedback_items, need_triage, triage_note, untriaged_runs
 from .access import exec_status
 from .regress import regress_file, regress_status
 from .autotest import FIXABLE, TESTABILITY, run_failures
@@ -161,7 +161,8 @@ def daily(ws: Ws) -> list[str]:
     pend = untriaged_runs(ws)
     if pend:
         later_fixed = [r for r in pend if triage_note(ws, r)]
-        todo.append(f"有 {len(pend)} 次运行的失败还没归因（最近一次 {pend[-1]['dir']}，{len(pend[-1]['failed'])} 个）"
+        n_last = len(need_triage(pend[-1])) + len(pend[-1].get("xfailed") or [])
+        todo.append(f"有 {len(pend)} 次运行的失败还没归因（最近一次 {pend[-1]['dir']}，{n_last} 个，含标了预期失败的）"
                     + (f"，其中 {len(later_fixed)} 次是后来改了用例才通过的，要补记录为什么改" if later_fixed else "")
                     + f" → {qa_cmd()} prompt triage")
     for tname in ws.cfg["targets"]:

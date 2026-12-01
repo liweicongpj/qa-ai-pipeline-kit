@@ -63,9 +63,16 @@ def last_run(ws: Ws) -> dict | None:
     return runs[-1] if runs else None
 
 
+def need_triage(run: dict) -> list[str]:
+    """这次运行里要归因的失败：用例自己的问题（用例代码错、前置没造出来）照报错修就行，不用归因。以前没分类的运行全都算。"""
+    from .autotest import FIXABLE  # noqa: E402
+    kinds = run.get("kinds") or {}
+    return [x for x in run["failed"] if kinds.get(x) not in FIXABLE]
+
+
 def untriaged_runs(ws: Ws) -> list[dict]:
-    """有失败、却没写归因（运行目录里没有 归因.md）的运行，旧的在前。"""
-    return [r for r in ws.state["autotest"]["runs"] if (r["failed"] or r.get("xfailed")) and not (ws.root / r["dir"] / "归因.md").exists()]
+    """有要归因的失败（或标了 xfail 的）、却没写归因（运行目录里没有 归因.md）的运行，旧的在前。"""
+    return [r for r in ws.state["autotest"]["runs"] if (need_triage(r) or r.get("xfailed")) and not (ws.root / r["dir"] / "归因.md").exists()]
 
 
 def triage_target(ws: Ws, which: str | None) -> dict | None:

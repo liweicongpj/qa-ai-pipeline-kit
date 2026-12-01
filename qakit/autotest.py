@@ -328,12 +328,13 @@ def cmd_autotest(args) -> int:
     prev = next((x for x in reversed(runs) if x.get("target", "default") == tname), None)
     failed, prev_failed = set(res["failed"]), set(prev["failed"]) if prev else set()
     fixed = sorted((prev_failed - failed) & set(res["tests"]))
-    # 上次失败、这次通过，中间改过用例、上次又没写归因：可能是把断言改成迁就服务，要补记录
+    # 上次失败、这次通过，中间改过用例、上次又没写归因：可能是把断言改成迁就服务，要补记录。
+    # 用例自己的问题（用例代码错、前置没造出来）照报错修好是正常流程（gen tests-fix 会把根因和改法记进那次运行的 修用例记录.md），不算
     untriaged_fix = []
     if fixed and not (ws.root / prev["dir"] / "归因.md").exists():
         prev_t = datetime.fromisoformat(prev["time"]).timestamp()
         if any(p.stat().st_mtime > prev_t for p in tests) or ((ws.auto / "invariants.py").exists() and (ws.auto / "invariants.py").stat().st_mtime > prev_t):
-            untriaged_fix = fixed
+            untriaged_fix = [x for x in fixed if (prev.get("kinds") or {}).get(x) not in FIXABLE]
     summary = {"time": now_iso(), "target": tname, "dir": ws.rel(run_dir), "total": len(res["tests"]), "failed": sorted(failed),
                "kinds": res["kinds"], "skips": res["skipped"][:200],
                "new_failed": sorted(failed - prev_failed), "fixed": fixed, "untriaged_fix": untriaged_fix,

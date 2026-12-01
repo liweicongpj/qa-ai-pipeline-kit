@@ -682,8 +682,12 @@ def cmd_selftest(args) -> int:
         assert r == 0 and read(t) == fixed, txt
         # 改了已有用例的业务断言要列给人看（“前置”复核不算）
         assert "改了已有用例的业务断言（2 个用例）" in txt and "test_zz_biz" in txt and "test_zz_setup：" not in txt, txt
+        rec = read(root / lr["dir"] / "修用例记录.md")
+        assert "test_zz_code" in rec and "读错一层" in rec, rec[:500]  # 修了哪些、模型写的根因和改法都记在那次运行里
         cmd_autotest(ns(action="run", start=True, k=None, target=None, rerun=True))
-        ok = not last_run(Ws(root))["failed"]
+        after = last_run(Ws(root))
+        # 用例自己的问题照报错修好、归因确认写错的照归因改：都不该再报“改了用例才通过、没写归因”
+        ok = not after["failed"] and not after.get("untriaged_fix") and lr["dir"] not in [r["dir"] for r in untriaged_runs(Ws(root))]
         t.unlink()
         (root / "autotest" / "可测性需求.md").unlink()
         return ok

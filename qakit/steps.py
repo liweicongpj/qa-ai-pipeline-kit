@@ -1371,8 +1371,12 @@ def after_step(ws: Ws, step: str, v: dict, ok: bool, written: list[Path], args) 
         out(f"写了：{'、'.join(rels)}。请人看断言，然后 {qa_cmd()} autotest run{v.get('target_opt', '')}（服务没在跑加 --start）。"
             f"跑完用例自己出错（{'、'.join(FIXABLE)}）的，{qa_cmd()} gen tests-fix 让 AI 照报错修")
     elif step == "tests-fix" and written:
-        out(f"改了：{'、'.join(rels)}。请人看改动（git diff），然后只重跑上次没过的：{qa_cmd()} autotest run --rerun{v.get('target_opt', '')}"
-            "（服务没在跑加 --start）")
+        # 根因和改法记进那次运行的文件夹：之后重跑通过时，人能查到为什么改了用例（不用再另写归因）
+        rec = ws.root / v["fix_run"] / "修用例记录.md"
+        write(rec, (read(rec).rstrip() + "\n\n" if rec.exists() else "# 修用例记录（gen tests-fix）\n\n") +
+              f"## {now_iso()[:16].replace('T', ' ')}\n\n修的用例：\n{v['fix_list']}\n\n改的文件：{'、'.join(rels)}\n\n{v.get('_note') or '（模型没写说明）'}\n")
+        out(f"改了：{'、'.join(rels)}。根因和改法记在 {ws.rel(rec)}。请人看改动（git diff），然后只重跑上次没过的："
+            f"{qa_cmd()} autotest run --rerun{v.get('target_opt', '')}（服务没在跑加 --start）")
     if step in ("tests-write", "tests-fix") and written:
         changed = []
         for p in written:
