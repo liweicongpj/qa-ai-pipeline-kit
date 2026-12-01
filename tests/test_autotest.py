@@ -81,6 +81,20 @@ def test_shared_modules_and_outline(tmp_path):
     assert "TC-01 R001-T01 第一条" in outline
 
 
+def test_existing_cases_by_docstring_and_requirement(tmp_path):
+    tests = tmp_path / "autotest" / "tests"
+    tests.mkdir(parents=True)
+    (tests / "test_a.py").write_text(
+        'def test_full(base_url):\n    """TC-04 R001-T05 鱼护带满进场"""\n\n\n'
+        'def test_other_req(base_url):\n    """TC-02 R002-T01 别的需求"""\n\n\n'
+        'def test_no_id(base_url):\n    """没写编号的老用例"""\n', encoding="utf-8")
+
+    class W:
+        auto = tmp_path / "autotest"
+    assert steps.existing_cases(W(), "autotest/tests", "R001") == {"TC-04": "test_full"}
+    assert steps.existing_cases(W(), "autotest/tests") == {"TC-04": "test_full", "TC-02": "test_other_req"}
+
+
 def test_assert_changes_skip_precondition_checks():
     old = ('def test_a(api):\n    assert x == 1, "前置：造好了"\n    assert gold == 15\n\n'
            'def test_b(api):\n    assert save["stats"] == 1\n\ndef test_c():\n    assert ok\n')

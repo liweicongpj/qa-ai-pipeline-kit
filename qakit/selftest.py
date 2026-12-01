@@ -688,6 +688,21 @@ def cmd_selftest(args) -> int:
         after = last_run(Ws(root))
         # 用例自己的问题照报错修好、归因确认写错的照归因改：都不该再报“改了用例才通过、没写归因”
         ok = not after["failed"] and not after.get("untriaged_fix") and lr["dir"] not in [r["dir"] for r in untriaged_runs(Ws(root))]
+        # 重出清单：已有用例（TC-91～94）没列进表里的发回去补——以前清单只写新用例，已有用例的说明消失、写错的预期没人复核
+        head = ("# 接口用例清单：自检\n\n## 用例\n\n| 用例编号 | 对应测试点 | 用例名称 | 前置条件（要准备的数据） | 操作步骤 | 预期结果 | 怎么测 |\n"
+                "|---|---|---|---|---|---|---|\n")
+        new_row = "| TC-95 | （无） | 新用例 | 无 | 1. 调接口 | 成功 | 接口自动化 |\n"
+        old_rows = "".join(f"| TC-9{i} | （无） | 已有用例 {i} | 无 | 1. 调接口 | 照旧 | 接口自动化 |\n" for i in range(1, 5))
+        tail = "\n## 已有用例要改的地方\n\n没有\n\n## 不做接口用例的测试点\n\n| 测试点 | 原因 | 建议怎么测 |\n|---|---|---|\n"
+        blk = lambda body: f"===== 文件：autotest/用例清单.md =====\n{body}===== 文件结束 =====\n"
+        cfg = json.loads(read(root / CONFIG))
+        cfg["models"]["修用例"]["replies"]["tests-plan"] = [blk(head + new_row + tail), blk(head + old_rows + new_row + tail)]
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        r, txt = quiet(lambda: cmd_gen(ns(what="tests-plan", model="修用例", req=None, run=None, target=None, module=None, review=False,
+                                          no_tools=False, force=False)))
+        plan = read(root / "autotest" / "用例清单.md")
+        assert r == 0 and "已有用例没列在" in txt and "TC-91 " in plan and "TC-95" in plan, txt[-1500:]
+        (root / "autotest" / "用例清单.md").unlink()
         t.unlink()
         (root / "autotest" / "可测性需求.md").unlink()
         return ok

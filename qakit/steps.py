@@ -550,6 +550,17 @@ def test_names(ws: Ws, with_status: bool = False) -> str:
     return "\n".join(f"- {n}" for n in names[:300]) or "（还没有用例）"
 
 
+def existing_cases(ws: Ws, tests_dir: str, req: str | None = None) -> dict[str, str]:
+    """已有用例：文档字符串第一行开头的用例编号（TC-04）→ 用例函数。指定了需求的，只算引用了这个需求测试点（R001-T05）的。"""
+    from .autotest import test_docs  # noqa: E402
+    res: dict[str, str] = {}
+    for tid, doc in test_docs(ws, {"tests": tests_dir.split("/", 1)[1]}).items():
+        m = re.match(r"\s*(TC-\d+)\b", doc)
+        if m and (not req or re.search(rf"\b{re.escape(req)}-T\d+", doc)):
+            res.setdefault(m.group(1), tid.split("::")[-1])
+    return res
+
+
 def shared_modules(files: list[Path]) -> list[Path]:
     """被别的用例文件导入的本地模块（共用的造数据函数）。写用例的每一轮都要看到它们的全文，不然各写各的、用错函数。"""
     import ast
@@ -754,7 +765,11 @@ def build_context(ws: Ws, step: str, v: dict) -> str:
                 final = f"## 最终测试点\n\n{clip(read(ws.root / v['req_dir'] / '最终测试点.md'), 40000)}" + PART
             api = api_section(ws, v["target"], final or "接口")
             wiki, _ = wiki_context(ws, final or "接口", mods)
+            existing = sorted(tdir.glob("test_*.py")) if tdir.exists() else []
             return final + PART.join([f"## 接口文档\n\n{api}", f"## 已有的用例（带最近一次运行的结果）\n\n{test_names(ws, with_status=True)}",
+                                      "## 已有用例代码的函数清单（每个用例的编号、说明在文档字符串里；断言细节用 read_file 读全文）\n\n" +
+                                      code_outline(ws, existing, 25000),
+                                      f"## 上一版用例清单（已有用例的说明从这里抄，再按规则复核；不是同一个需求的只当参考）\n\n{clip(plan, 30000) if plan else '（还没有）'}",
                                       f"## 和其他模块共用的数值（谁会改它：算预期时要算进去或避开）\n\n{coupling_text(ws, [m for m in ws.modules()])}",
                                       f"## 知识库\n\n{wiki}"])
         if step == "tests-write":
@@ -974,7 +989,16 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
             missing = [f"{rid}-{n}" for n in nos if not re.search(rf"{re.escape(rid)}-{re.escape(n)}(?!\d)", plan)]
             if missing:
                 probs.append(f"这些定稿测试点在用例清单里没出现：{'、'.join(missing[:20])}。"
-                             "每条要么有对应的用例（写上编号），要么写进清单里“## 不做接口用例的测试点”一节，说明原因（手工测、要改配置、看埋点后台……）")
+                             "每条要么有对应的用例（新写的、已有的都列在“## 用例”表里，写上编号），要么写进清单里“## 不做接口用例的测试点”一节，"
+                             "说明原因（手工测、要改配置、看埋点后台……）；已有用例覆盖的不要放进“不做接口用例”")
+        if (ws.auto / "用例清单.md").exists():
+            # 已有的用例也要列在表里、按新规则复核：以前清单只写新用例，已有用例的说明从清单里消失，写错的预期没人再看
+            plan = read(ws.auto / "用例清单.md")
+            gone = [f"{k}（{fn}）" for k, fn in existing_cases(ws, v["tests_dir"], v.get("req")).items()
+                    if not re.search(rf"^\|\s*\**{re.escape(k)}\**\s*\|", plan, re.M)]
+            if gone:
+                probs.append(f"这些已有用例没列在“## 用例”表里：{'、'.join(gone[:20])}。已有用例也要列（编号不变，说明照上一版清单或用例代码写），"
+                             "并按规则复核预期；写错的改正，再在“## 已有用例要改的地方”里写清改什么、为什么")
     if step in ("cfg-check", "tests-write", "tests-fix"):
         for p in written:
             if p.suffix == ".py":

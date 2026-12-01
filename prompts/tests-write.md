@@ -16,6 +16,6 @@
 7. 结果靠随机的：先找能固定的办法；只能反复试的先估一下概率，要试很多次才可能成一次的标 skip（reason 写“等接口：需要能固定随机结果……”）
 8. 缺测试自己的工具可以写在 autotest/tools/；不能改被测项目的代码，要开发加调试接口的告诉用户
 9. 不变量写进 autotest/invariants.py：定义 check(base_url) -> list[str]，查不变量，返回违反的描述（空列表 = 没问题）。框架的 conftest.py 会在每个用例结束后自动调用；个别用例确实不适用时加 @pytest.mark.no_invariants
-10. 写完运行 python -m pytest {{tests_dir}} --collect-only -q 确认能收集到
+10. 清单里已经有代码的用例不要重写；清单“## 已有用例要改的地方”里列的，先读全文、照它改。写完运行 python -m pytest {{tests_dir}} --collect-only -q 确认能收集到
 11. 停下来：告诉用户写了哪些用例和不变量，请用户看断言；然后运行 {{qa}} autotest run{{target_opt}}（服务没在跑可加 --start）。
     跑完用例自己出错（用例代码错、前置没造出来）的，用 {{qa}} prompt tests-fix{{target_opt}} 照报错修
