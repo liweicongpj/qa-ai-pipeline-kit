@@ -28,7 +28,7 @@ import qa_models
 from .common import PART, QaError, bigrams, fit_parts, md_cells, md_sep, now_iso, out, qa_cmd, read, render, run, stamp, strip_fence, sub_env, today, write
 from .workspace import Ws, run_hook, ws_from_args
 from .corpus import LINK_PAGE, all_links, in_req_dir, index_path, link_page_rows, open_index, retrieved_context
-from .wiki import coupling_gaps, coupling_text, module_catalog, wiki_check
+from .wiki import OBSOLETE, coupling_gaps, coupling_text, module_catalog, obsolete_bad_rows, wiki_check
 from .reqs import make_review, parse_points, pending_change
 from .prompts import PROMPTS, StepSkip, prompt_values
 from .gen import build_req_prompt, build_triage_prompt, log_call, usage_line, wiki_context
@@ -740,6 +740,7 @@ def parse_blocks(ws: Ws, text: str, allow: list[str], deny: list[str]) -> tuple[
     if not blocks and not problems and not row_blocks:
         problems.append("没找到文件块：每个文件要用“===== 文件：路径 =====”开头、“===== 文件结束 =====”结尾，中间写完整内容")
     note = re.sub(r"^#+\s*给人看的说明\s*\n?", "", BLOCK_RE.sub("", rest).strip()).strip()
+    note = re.sub(r"(\n[ \t]*){3,}", "\n\n", note)  # 拿掉文件块后留下的一串空行
     return blocks, problems, note
 
 
@@ -752,6 +753,7 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
     elif step == "clarify":
         probs += clarify.problems(read(written[0]))
     elif step in ("wiki-build", "wiki-update", "wiki-merge", "feedback"):
+        probs += drop_bad_new_rows(ws, before)
         now, _ = wiki_check(ws)
         # wiki/log.md 是框架在检查通过以后才写的：这里不算它（以前新工作区第一次整理会为它白白返工两轮）
         probs += [f"知识库格式检查：{p}" for p in now if p not in before.get("wiki", []) and "wiki/log.md" not in p]
@@ -827,8 +829,39 @@ def shared_rows(ws: Ws) -> dict[str, set[str]]:
     return res
 
 
+def shared_keys(ws: Ws) -> dict[str, set[tuple[str, ...]]]:
+    """几张共用表现在各有哪些行（按改表块认行的那几格）：跑一步前记下，不在里面的就是这一步新加的。"""
+    from .common import md_tables  # noqa: E402
+    return {rel: {_row_key(c, n) for t in md_tables(read(ws.root / rel)) for c in t[1:]} if (ws.root / rel).exists() else set()
+            for rel, n in SHARED_TABLES.items()}
+
+
+def drop_bad_new_rows(ws: Ws, before: dict) -> list[str]:
+    """这一步新加的过时登记对不上原文：从表里撤掉，问题照样发回去让模型改好重新加。
+    不撤的话，模型改的正好是认行的那几格（抄错的原文），改好的行会加成新行，错的那行一直留在表里，检查永远不过。
+    这一步以前就有的行（人审过的）不动。"""
+    rel = f"wiki/{OBSOLETE}"
+    old, n = (before.get("keys") or {}).get(rel), SHARED_TABLES[rel]
+    if old is None:
+        return []
+    bad = [(r, m) for r, m in obsolete_bad_rows(ws) if _row_key(r["cells"], n) not in old]
+    if not bad:
+        return []
+    drop = {_row_key(r["cells"], n) for r, _ in bad}
+    p = ws.root / rel
+    keep = [x for x in read(p).splitlines() if not ((c := md_cells(x)) and not md_sep(c) and _row_key(c, n) in drop)]
+    write(p, "\n".join(keep).rstrip() + "\n")
+    out(f"  {rel}：这一步新加的 {len(bad)} 行对不上原文，先从表里撤掉了（{'、'.join(' / '.join(k for k in key if k)[:40] for key in drop)}）")
+    return [f"{m}。这一行是这一步新加的，多半是原文没抄对，框架已经把它从表里撤掉了（撤掉的行：{('| ' + ' | '.join(r['cells']) + ' |')[:300]}）；"
+            "要登记就用 read_doc 读原文、照原样抄“过时的原文”，再用“改表”块重新加这一行" for r, m in bad]
+
+
+def shared_in(allow: list[str], deny: list[str]) -> list[str]:
+    return [t for t in SHARED_TABLES if any(fnmatch.fnmatch(t, a) for a in allow) and not any(fnmatch.fnmatch(t, d) for d in deny)]
+
+
 def output_rules(allow: list[str], deny: list[str]) -> str:
-    shared = [t for t in SHARED_TABLES if any(fnmatch.fnmatch(t, a) for a in allow) and not any(fnmatch.fnmatch(t, d) for d in deny)]
+    shared = shared_in(allow, deny)
     rows = ("\n\n共用表（" + "、".join(shared) + "）要加行、改行时**不用整份重写**，用“改表”块只写要加和要改的行（表头不用写）：\n\n"
             "===== 改表：wiki/耦合关系.md =====\n| 新的共用数值 | …（每行格数和表头一样） |\n| 原来就有的那行（第一格照原样抄） | …改过以后的整行 |\n===== 改表结束 =====\n\n"
             "框架按第一格认行（过时资料.md、配置关联.md 按前三格）：和现有的哪一行一字不差就替换那一行，没有的加到表尾；"
@@ -968,7 +1001,8 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
         return True, [], []
     before = {"wiki": wiki_check(ws)[0] if step.startswith("wiki-") or step == "feedback" else [],
               "links": {(r["from"], r["col"], r["to"]): r["verdict"] for r in link_page_rows(ws)},
-              "rows": shared_rows(ws) if step.startswith("wiki-") or step == "feedback" else {}}
+              "rows": shared_rows(ws) if step.startswith("wiki-") or step == "feedback" else {},
+              "keys": shared_keys(ws) if step.startswith("wiki-") or step == "feedback" else {}}
     if step == "cfg-check":
         before["final_points"] = len(parse_points(ws.root / v["req_dir"] / "最终测试点.md"))
     extra = {"req": v.get("req")} if v.get("req") else ({"run": v["run_dir"]} if v.get("run_dir") else {})
@@ -1008,7 +1042,8 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
             blocks, probs, note = parse_blocks(ws, r.text, a, d)
             if note:
                 write(rec / "给人看的说明.md", note + "\n")
-                out("模型的说明：" + clip(note, 1500).replace("\n", "\n  "))
+                shown = note if len(note) <= 1500 else note[:1500] + f"\n…（还有 {len(note) - 1500} 字，全文见 {ws.rel(rec / '给人看的说明.md')}）"
+                out("模型的说明：" + shown.replace("\n", "\n  "))
             v["_note"] = note
             if not blocks and spec.get("may_be_empty") and note and all(p.startswith("没找到文件块") for p in probs):
                 return True, written, []  # 模型判断没有要改的
@@ -1032,7 +1067,8 @@ def run_step(ws: Ws, step: str, v: dict, models: list[tuple[str, dict]], args) -
         if rnd < int(g["repair_rounds"]):
             out(f"  检查发现 {len(probs)} 个问题，发回去让模型改：" + "；".join(x.splitlines()[0][:120] for x in probs[:3]))
             fix = ("\n\n## 你上一次的输出\n\n" + clip(fix_text, max(3000, limit // 3) if limit else 60000) + "\n\n## 框架检查发现的问题（改好后重新输出"
-                   + ("完整的测试点" if spec["mode"] == "single" else "需要改的文件，每个都写完整内容") + "）\n\n" +
+                   + ("完整的测试点" if spec["mode"] == "single" else "需要改的文件，每个都写完整内容" +
+                      ("；共用表照样用“改表”块，只写要加、要改的行" if shared_in(a, d) else "")) + "）\n\n" +
                    "\n".join(f"- {x}" for x in probs))
             base = user
             if limit and len(system) + len(user) + len(fix) > limit:  # 小模型装不下：资料再压短一些，给上一次的输出和问题腾地方

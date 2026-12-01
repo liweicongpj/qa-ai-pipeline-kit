@@ -133,6 +133,14 @@ def test_obsolete_snippet_ignores_markdown_marks_and_loose_section():
     assert not wiki._section_ok("§7 钓具强化", "27_长线目标 > 8. 星级塘")
 
 
+def test_obsolete_snippet_ignores_quote_style_and_full_half_width():
+    # 沙盒实测：原文是直引号 "爆护！"，模型抄成弯引号“爆护！”，逐字比对不上，返工三轮都没过
+    doc = '每场一个鱼护进度条，钓满即"爆护！"（全屏庆祝 + 额外经验）。'
+    for s in ("钓满即“爆护！”（全屏庆祝 + 额外经验）", "钓满即爆护！（全屏庆祝+额外经验）", "钓满即「爆护!」(全屏庆祝 + 额外经验)"):
+        assert wiki._snippet_re(s).search(doc), s
+    assert not wiki._snippet_re("钓满即“爆护！”（全屏庆祝 + 额外金币）").search(doc)
+
+
 # ── 检索层 ──
 
 def test_json_tables_three_shapes_and_inherited_comment(tmp_path):

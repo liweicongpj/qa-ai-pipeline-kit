@@ -19,7 +19,7 @@ from .wiki import CATALOG, COUPLING, OBSOLETE, annotate_obsolete, cmd_combos, cm
 from .reqs import cmd_accept, cmd_defect, cmd_req, cmd_review, defect_info, new_req, parse_points, pending_change
 from .prompts import cmd_prompt, last_run, triage_target, untriaged_runs
 from .gen import bench_runs, cmd_bench
-from .steps import cmd_gen
+from .steps import cmd_gen, drop_bad_new_rows, shared_keys
 from . import clarify
 from .access import cmd_access, cmd_exec, cmd_impact
 from .autotest import cmd_autotest
@@ -477,14 +477,21 @@ def cmd_selftest(args) -> int:
         part = next(h for h in annotate_obsolete(w, hits) if "领取" in h["title"])
         ok_part = ("零头留到下次【⚠️已过时" in part["text"] and "冷却" in part["text"].split("【⚠️已过时")[1]  # 同一节里还在用的规则不标
                    and not part["text"].startswith("【"))
+        before = {"keys": shared_keys(w)}  # 下面三行算 AI 这一步新加的
         write(root / "wiki" / OBSOLETE, read(root / "wiki" / OBSOLETE) + "| 营业款.docx | 翻倍规则 |  | R001 | wiki | 2026-11-27 |\n"
+                                                                     "| 营业款.docx | 领取 | 零头“留到”下次 | R002 | wiki | 2026-11-30 |\n"
                                                                      "| 营业款.docx | 领取 | 根本没有这一句 | R001 | wiki | 2026-11-27 |\n")
         whole = annotate_obsolete(Ws(root), [{"path": part["path"], "title": "营业款 > 翻倍规则", "text": "封顶两倍"}, part])
-        probs = obsolete_problems(Ws(root))
-        write(root / "wiki" / OBSOLETE, "\n".join(read(root / "wiki" / OBSOLETE).splitlines()[:-1]) + "\n")  # 删掉对不上原文的那条
-        return (ok_part and whole[-1]["text"].startswith("【⚠️这一节已整体过时") and len(probs) == 1 and "根本没有" in probs[0]
-                and not obsolete_problems(Ws(root)))
-    step("过时资料：只标过时的那一句（同节其他规则照常）、整节作废的排到后面、登记对不上原文会报出来", obsolete_flow)
+        probs = obsolete_problems(Ws(root))  # 引号抄得和原文不一样的不算对不上
+        dropped, _ = quiet(lambda: drop_bad_new_rows(Ws(root), before))  # 对不上原文的那条是这一步新加的：框架撤掉
+        page = read(root / "wiki" / OBSOLETE)
+        ok = (ok_part and whole[-1]["text"].startswith("【⚠️这一节已整体过时") and len(probs) == 1 and "根本没有" in probs[0]
+              and len(dropped) == 1 and "撤掉" in dropped[0] and "根本没有" not in page and "零头“留到”下次" in page
+              and "| 营业款.docx | 领取 | 零头留到下次 |" in page and not obsolete_problems(Ws(root)))
+        write(root / "wiki" / OBSOLETE, "".join(x for x in page.splitlines(True) if "零头“留到”下次" not in x))  # 后面的步骤只要原来两行
+        return ok
+    step("过时资料：只标过时的那一句（同节其他规则照常）、整节作废的排到后面、登记对不上原文会报出来、引号抄得不一样不算错、"
+         "AI 这一步新加的错行框架撤掉", obsolete_flow)
 
     def change_flow():
         w = Ws(root)

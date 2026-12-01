@@ -96,6 +96,40 @@ def test_rows_block_on_top_of_full_block_and_nothing_changed(tmp_path):
     assert steps.parse_blocks(ws, same, ["wiki/*.md"], [])[:2] == ([], [])
 
 
+def test_new_obsolete_row_failing_check_is_dropped_and_old_rows_stay(tmp_path, monkeypatch):
+    # 沙盒实测：模型把原文的直引号抄成弯引号，检查不过；它改的正是认行的“过时的原文”，改好的行加成新行，错行一直留着
+    from qakit.common import md_tables
+    (tmp_path / "wiki").mkdir()
+    page = tmp_path / "wiki" / "过时资料.md"
+    page.write_text("# 过时资料\n\n| 资料 | 章节 | 过时的原文 | 被什么替代 | 现行规则在哪 | 日期 |\n|---|---|---|---|---|---|\n"
+                    "| 设计.md | §2 | 鱼护 12 斤起 | R001 | 爆护.md | 11-28 |\n\n表后面的说明\n", encoding="utf-8")
+    ws = RootOnly(tmp_path)
+    before = {"keys": steps.shared_keys(ws)}
+    bad_row = "| 设计.md | §4.2 | 钓满即“爆护！” | R001 | 爆护.md | 11-30 |"
+    blocks, probs, _ = steps.parse_blocks(ws, f"===== 改表：wiki/过时资料.md =====\n{bad_row}\n===== 改表结束 =====\n", ["wiki/*.md"], [])
+    page.write_text(dict(blocks)["wiki/过时资料.md"], encoding="utf-8")
+    # 假装两行都对不上原文：以前就有的（人审过的）那行不能撤，只撤这一步新加的
+    fake = lambda _ws: [({"cells": c}, f"wiki/过时资料.md：找不到“{c[2]}”") for c in md_tables(page.read_text(encoding="utf-8"))[0][1:]]
+    monkeypatch.setattr(steps, "obsolete_bad_rows", fake)
+    probs = steps.drop_bad_new_rows(ws, before)
+    text = page.read_text(encoding="utf-8")
+    assert len(probs) == 1 and "撤掉" in probs[0] and "钓满即“爆护！”" in probs[0] and "改表" in probs[0]
+    assert "钓满即“爆护！”" not in text and "| 设计.md | §2 | 鱼护 12 斤起 |" in text and text.endswith("表后面的说明\n")
+    # 下一轮模型改好重新加：表里只有改好的那一行
+    good = "| 设计.md | §4.2 | 钓满即\"爆护！\" | R001 | 爆护.md | 11-30 |"
+    blocks, _, _ = steps.parse_blocks(ws, f"===== 改表：wiki/过时资料.md =====\n{good}\n===== 改表结束 =====\n", ["wiki/*.md"], [])
+    assert dict(blocks)["wiki/过时资料.md"].count("§4.2") == 1
+    # 文件不存在时（第一次整理）所有行都算新加的；没有 keys（不是整理知识库的步骤）就什么都不撤
+    assert steps.shared_keys(RootOnly(tmp_path / "空"))["wiki/过时资料.md"] == set()
+    assert steps.drop_bad_new_rows(ws, {}) == []
+
+
+def test_note_collapses_blank_lines_left_by_blocks(tmp_path):
+    text = "核对完成。\n\n===== 文件：wiki/a.md =====\nx\n===== 文件结束 =====\n\n\n  \n\n## 给人看的说明\n\n改了 a"
+    note = steps.parse_blocks(RootOnly(tmp_path), text, ["wiki/*.md"], [])[2]
+    assert "\n\n\n" not in note and note.startswith("核对完成。\n\n")
+
+
 def test_output_rules_mention_rows_block_only_for_shared_tables():
     assert "===== 改表：" in steps.output_rules(["wiki/*.md"], ["wiki/log.md"])
     assert "改表" not in steps.output_rules(["autotest/用例清单.md"], [])

@@ -379,6 +379,7 @@ def obsolete_rows(ws: Ws) -> list[dict]:
         rows = []
         for r in table[1:]:
             c = {k: (r[i].strip() if i is not None and i < len(r) else "") for k, i in cols.items()}
+            c["cells"] = r  # 整行原样：AI 这一步新加的行对不上原文时，按它认行撤掉
             c["doc"], c["text"] = c["doc"].strip("`"), c["text"].strip("“”\"'「」`")
             if re.fullmatch(r"[（(]?\s*(整|全)(节|份|篇|个|段)[^）)]{0,12}(作废|过时|不用)\s*[）)]?|[（(]?(空|无|—|-)[）)]?", c["text"]):
                 c["text"] = ""  # 模型写“（整节作废）”表示整节过时：等同于原文那格留空
@@ -393,11 +394,16 @@ def _doc_match(doc: str, path: str) -> bool:
     return name == doc or Path(path).stem == doc or path.replace("\\", "/").endswith(doc.replace("\\", "/"))
 
 
+_SNIP_SKIP = r"[\s*_`|\\" + "“”\"'‘’「」『』＂＇〝〞" + "]"
+_SNIP_SAME = {ch: "[" + re.escape(g) + "]" for g in ("（(", "）)", "：:", "，,", "；;", "！!", "？?", "～~") for ch in g}
+
+
 def _snippet_re(snippet: str) -> re.Pattern:
-    """登记的原文片段 → 宽松匹配：不管空白和 Markdown 记号（加粗 **、代码 `、表格竖线 |、转义 \\）。
-    原文是“**埋点**：先不加”、模型抄成“埋点：先不加”，或者抄表格行时竖线被转义，都能对上。"""
-    chars = [re.escape(ch) for ch in re.sub(r"[\s*_`|\\]+", "", snippet)]
-    return re.compile(r"[\s*_`|\\]*".join(chars) if chars else r"(?!)")
+    """登记的原文片段 → 宽松匹配：不管空白、Markdown 记号（加粗 **、代码 `、表格竖线 |、转义 \\）和引号，
+    全角半角的括号、冒号、逗号等算一样。原文是“**埋点**：先不加”、模型抄成“埋点：先不加”，
+    抄表格行时竖线被转义，或者把原文的直引号 "爆护！" 抄成弯引号“爆护！”，都能对上。"""
+    chars = [_SNIP_SAME.get(ch) or re.escape(ch) for ch in re.sub(_SNIP_SKIP + "+", "", snippet)]
+    return re.compile((_SNIP_SKIP + "*").join(chars) if chars else r"(?!)")
 
 
 def _section_ok(section: str, title: str) -> bool:
@@ -446,23 +452,23 @@ def annotate_obsolete(ws: Ws, hits: list[dict], reorder: bool = True) -> list[di
     return keep + tail
 
 
-def obsolete_problems(ws: Ws) -> list[str]:
-    """过时登记对不上原文（文档后来改了、文件名写错）就报出来，免得标错地方或漏标。"""
+def obsolete_bad_rows(ws: Ws) -> list[tuple[dict, str]]:
+    """过时登记对不上原文（文档后来改了、文件名写错）的行和问题，免得标错地方或漏标。"""
     rows = obsolete_rows(ws)
     if not rows or not index_path(ws).exists():
         return []
     idx = open_index(ws)
-    probs = []
+    bad = []
     try:
         for r in rows:
             paths, _ = qa_index.file_chunks(idx, r["doc"])
             if not paths:
                 name = re.sub(r"[（(][^）)]*[）)]\s*$", "", r["doc"]).strip()
                 if idx.con.execute("SELECT 1 FROM tables WHERE name=?", (name,)).fetchone():
-                    probs.append(f"wiki/{OBSOLETE}：“{r['doc']}”是配置表，不是文档。过时资料只登记文档里过时的那句原文；"
-                                 "配置表的注释、旧值和现行规则对不上的，不要登记在这里，写进相关模块页的“## 待确认”（写清表名、字段、两边各是什么）")
+                    bad.append((r, f"wiki/{OBSOLETE}：“{r['doc']}”是配置表，不是文档。过时资料只登记文档里过时的那句原文；"
+                                   "配置表的注释、旧值和现行规则对不上的，不要登记在这里，写进相关模块页的“## 待确认”（写清表名、字段、两边各是什么）"))
                 elif not (ws.raw / r["doc"]).exists():
-                    probs.append(f"wiki/{OBSOLETE}：资料索引里没有“{r['doc']}”（文件名写错了，或资料被删了）")
+                    bad.append((r, f"wiki/{OBSOLETE}：资料索引里没有“{r['doc']}”（文件名写错了，或资料被删了）"))
                 continue
             if not r["text"]:
                 continue
@@ -470,10 +476,14 @@ def obsolete_problems(ws: Ws) -> list[str]:
             pat = _snippet_re(r["text"])
             # 连小节标题一起找：过时的那句有时就写在标题里（“### 4.2 设施（首发 6 种，各 0~5 级）”），段落正文里没有
             if not any(pat.search(title + "\n" + t) for title, t in chunks if _section_ok(r["section"], title)):
-                probs.append(f"wiki/{OBSOLETE}：在“{r['doc']}”{('的“' + r['section'] + '”') if r['section'] else ''}里找不到“{r['text'][:30]}”（文档可能改过了，更新登记）")
+                bad.append((r, f"wiki/{OBSOLETE}：在“{r['doc']}”{('的“' + r['section'] + '”') if r['section'] else ''}里找不到“{r['text'][:30]}”（文档可能改过了，更新登记）"))
     finally:
         idx.close()
-    return probs
+    return bad
+
+
+def obsolete_problems(ws: Ws) -> list[str]:
+    return [p for _, p in obsolete_bad_rows(ws)]
 
 
 def todo_items(ws: Ws) -> list[tuple[str, str]]:
@@ -584,8 +594,10 @@ def cmd_wiki(args) -> int:
         else:
             out("格式检查通过（每页有来源、引用的资料都在、目录齐全）。内容对不对要人审。")
         return 1 if problems else 0
-    if problems and not args.force:
-        out("知识库格式检查没通过，先修好（python qa.py wiki check 看明细），确实要提交就加 --force。")
+    if problems and not args.force:  # 问题直接列出来：网页上点提交的人没法另外去跑 wiki check
+        out(f"知识库格式检查没通过，有 {len(problems)} 个问题，先修好再提交（确实要提交就加 --force）：")
+        for p in problems:
+            out("  · " + p)
         return 1
     if not args.message:
         out("要写提交说明：python qa.py wiki commit -m \"改了什么\"")
