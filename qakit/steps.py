@@ -550,6 +550,31 @@ def test_names(ws: Ws, with_status: bool = False) -> str:
     return "\n".join(f"- {n}" for n in names[:300]) or "（还没有用例）"
 
 
+WIKI_TODO_REF = re.compile(r"(wiki/[^\s`，。；、（）()|“”\"]+?\.md)\s*的?\s*待确认\s*(?:第\s*(\d+)\s*条|[“\"]([^”\"\n]{4,80})[”\"])")
+
+
+def bad_wiki_refs(ws: Ws, text: str) -> list[str]:
+    """给人看的清单里引用知识页的待确认条目（“wiki/modules/爆护.md 待确认第 5 条”“……待确认“原话””），核对是不是真在那一页：
+    页面要在；写了第 N 条的，那页的待确认要有 N 条；引了原话的，那页里要真有这句（引错页的人看了找不到）。"""
+    from .wiki import _snippet_re  # noqa: E402  比对不管空白、引号、全半角
+    probs = []
+    for m in WIKI_TODO_REF.finditer(text):
+        rel, nth, quote = m.group(1), m.group(2), m.group(3)
+        p = ws.root / rel
+        if not p.exists():
+            probs.append(f"引用的 {rel} 不存在（“{m.group(0)[:60]}”）：引用要写真实的页面")
+            continue
+        page = read(p)
+        if quote and not _snippet_re(quote).search(page):
+            probs.append(f"{rel} 里没有待确认“{quote}”：可能在别的页，引用要写对页面（用 read_file 看一眼再写）")
+        if nth:
+            body = re.split(r"^#+[^\n]*待确认[^\n]*$", page, maxsplit=1, flags=re.M)
+            items = len(re.findall(r"^(?:[-*]|\d+[.、])\s", re.split(r"^#+\s", body[1], maxsplit=1, flags=re.M)[0], re.M)) if len(body) > 1 else 0
+            if items < int(nth):
+                probs.append(f"{rel} 的待确认只有 {items} 条，没有第 {nth} 条：引用要写对页面和条目")
+    return probs
+
+
 def existing_cases(ws: Ws, tests_dir: str, req: str | None = None) -> dict[str, str]:
     """已有用例：文档字符串第一行开头的用例编号（TC-04）→ 用例函数。指定了需求的，只算引用了这个需求测试点（R001-T05）的。"""
     from .autotest import test_docs  # noqa: E402
@@ -934,6 +959,8 @@ def parse_blocks(ws: Ws, text: str, allow: list[str], deny: list[str]) -> tuple[
         problems.append("没找到文件块：每个文件要用“===== 文件：路径 =====”开头、“===== 文件结束 =====”结尾，中间写完整内容")
     note = re.sub(r"^#+\s*给人看的说明\s*\n?", "", BLOCK_RE.sub("", rest).strip()).strip()
     note = re.sub(r"(\n[ \t]*){3,}", "\n\n", note)  # 拿掉文件块后留下的一串空行
+    # 输出被截断时最后一个文件没写完（没有结束行）：那半截文件不算说明（以前整段文件内容显示成了“模型的说明”）
+    note = re.split(r"^=====\s*(?:文件|改表)[：:]", note, maxsplit=1, flags=re.M)[0].strip()
     return blocks, problems, note
 
 
@@ -943,6 +970,7 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
     if step == "testpoints":
         if not parse_points(written[0]):
             probs.append("没解析出测试点表格：表头要照模板（编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证），每行一条")
+        probs += bad_wiki_refs(ws, read(written[0]))
     elif step == "clarify":
         probs += clarify.problems(read(written[0]))
     elif step in ("wiki-build", "wiki-update", "wiki-merge", "feedback"):
@@ -994,6 +1022,7 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
         if (ws.auto / "用例清单.md").exists():
             # 已有的用例也要列在表里、按新规则复核：以前清单只写新用例，已有用例的说明从清单里消失，写错的预期没人再看
             plan = read(ws.auto / "用例清单.md")
+            probs += bad_wiki_refs(ws, plan)
             gone = [f"{k}（{fn}）" for k, fn in existing_cases(ws, v["tests_dir"], v.get("req")).items()
                     if not re.search(rf"^\|\s*\**{re.escape(k)}\**\s*\|", plan, re.M)]
             if gone:

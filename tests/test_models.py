@@ -124,6 +124,30 @@ def test_new_obsolete_row_failing_check_is_dropped_and_old_rows_stay(tmp_path, m
     assert steps.drop_bad_new_rows(ws, {}) == []
 
 
+def test_wiki_todo_refs_must_point_to_the_right_page(tmp_path):
+    # 沙盒实测：清单写“见 wiki/modules/放鱼与鱼护.md 待确认‘Q09 入护总重与代码现状的差异’”，那条其实在爆护页
+    (tmp_path / "wiki" / "modules").mkdir(parents=True)
+    (tmp_path / "wiki" / "modules" / "爆护.md").write_text(
+        "# 爆护\n\n## 待确认\n\n- 至少留 1 斤怎么判？\n- Q09“入护总重”与代码现状的差异？只有 net2 场按入护判\n\n## 别的\n\n- 不算\n", encoding="utf-8")
+    (tmp_path / "wiki" / "modules" / "放鱼与鱼护.md").write_text("# 放鱼与鱼护\n\n## 待确认\n\n- 跨天怎么处理\n", encoding="utf-8")
+    ws = RootOnly(tmp_path)
+    ok = ("见 wiki/modules/爆护.md 待确认第 2 条；wiki/modules/爆护.md 待确认“Q09 入护总重与代码现状的差异”；"
+          "wiki/modules/爆护.md 的待确认第 1 条")
+    assert steps.bad_wiki_refs(ws, ok) == []
+    bad = ("见 wiki/modules/放鱼与鱼护.md 待确认“Q09 入护总重与代码现状的差异”；wiki/modules/爆护.md 待确认第 3 条；"
+           "wiki/modules/没有这页.md 待确认第 1 条；只写“见待确认第 5 条”的不在这里查")
+    probs = steps.bad_wiki_refs(ws, bad)
+    assert len(probs) == 3 and "放鱼与鱼护.md 里没有待确认" in probs[0] and "只有 2 条，没有第 3 条" in probs[1] and "不存在" in probs[2]
+
+
+def test_note_drops_unfinished_file_block(tmp_path):
+    # 输出被截断：最后一个文件块没有结束行，那半截内容不该显示成“模型的说明”
+    text = ("## 给人看的说明\n\n写了清单\n\n===== 文件：wiki/a.md =====\nx\n===== 文件结束 =====\n"
+            "===== 文件：autotest/组合因素.md =====\n| 因素 | 取值 |\n| 钓场 | p0")
+    blocks, _, note = steps.parse_blocks(RootOnly(tmp_path), text, ["wiki/*.md", "autotest/*.md"], [])
+    assert [r for r, _ in blocks] == ["wiki/a.md"] and note == "写了清单"
+
+
 def test_note_collapses_blank_lines_left_by_blocks(tmp_path):
     text = "核对完成。\n\n===== 文件：wiki/a.md =====\nx\n===== 文件结束 =====\n\n\n  \n\n## 给人看的说明\n\n改了 a"
     note = steps.parse_blocks(RootOnly(tmp_path), text, ["wiki/*.md"], [])[2]
