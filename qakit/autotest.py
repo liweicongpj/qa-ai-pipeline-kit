@@ -38,6 +38,10 @@ def healthy(t: dict) -> bool:
         except Exception:
             return False
     # 非 HTTP 协议（tcp://、ws:// 等）或没配健康检查路径：只看端口能不能连上
+    return port_open(url)
+
+
+def port_open(url: str) -> bool:
     m = re.match(r"(\w+)://\[?([^/\]]+?)\]?(?::(\d+))?(?:/|$)", url)
     if not m:
         return False
@@ -73,6 +77,19 @@ class Target:
         self.__exit__()
         raise QaError(f"被测服务 60 秒内没响应（检查 base_url {self.t.get('base_url')} 和 health_path {self.t.get('health_path')}）。服务输出：{tail or '（没有输出）'}")
 
+    def wait_gone(self) -> None:
+        """等端口真的空出来。start_cmd 经过一层外壳（shell）启动，外壳退了不等于服务停了：
+        不等的话，接着再启动一次会撞上还没停的旧服务（macOS / Linux 上遇到过）。"""
+        for i in range(100):
+            if not port_open(self.t.get("base_url") or ""):
+                return
+            if i == 50 and os.name != "nt":  # 5 秒还不停：不再客气
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            time.sleep(0.1)
+
     def __exit__(self, *exc):
         if self.proc and self.proc.poll() is None:
             if os.name == "nt":
@@ -86,6 +103,7 @@ class Target:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+            self.wait_gone()
         if self.log:
             self.log.close()
 

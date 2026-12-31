@@ -104,3 +104,24 @@ def test_assert_changes_skip_precondition_checks():
     assert len(ch) == 3 and ch[0].startswith("test_a：去掉 `gold == 15`；加了 `gold == -62`")
     assert "前置" not in ch[0] and ch[1].startswith("test_b：") and ch[2] == "test_c：整个用例删了"
     assert steps.assert_changes(old, old) == [] and steps.assert_changes("def broken(", new) == []
+
+
+def test_stop_waits_until_port_is_free(tmp_path):
+    """服务收到停止信号后还要收一会儿尾：关掉以后端口必须真的空出来，马上再启动不能撞上旧的。"""
+    import socket
+    import sys
+    from types import SimpleNamespace
+    from qakit.autotest import Target, port_open
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    f = tmp_path / "svc.py"
+    f.write_text("import signal, time, http.server\n"
+                 "def slow(*a):\n    time.sleep(1)\n    raise SystemExit\n"
+                 "signal.signal(signal.SIGTERM, slow)\n"
+                 f"http.server.HTTPServer(('127.0.0.1', {port}), http.server.SimpleHTTPRequestHandler).serve_forever()\n", encoding="utf-8")
+    t = {"base_url": f"http://127.0.0.1:{port}", "health_path": "/", "start_cmd": f'"{sys.executable}" "{f}"; true' if sys.platform != "win32" else f'"{sys.executable}" "{f}"'}
+    for _ in range(2):
+        with Target(SimpleNamespace(root=tmp_path), t):
+            assert port_open(t["base_url"])
+        assert not port_open(t["base_url"])

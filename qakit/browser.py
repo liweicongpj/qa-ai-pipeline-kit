@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import socket
+import socketserver
 import struct
 import subprocess
 import tempfile
@@ -58,6 +59,10 @@ class _Files(SimpleHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):  # 标准库这里会反查本机域名，macOS 上一次要等好几秒，用不着
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):  # 浏览器关掉时断开的连接，不用打一屏报错
         pass

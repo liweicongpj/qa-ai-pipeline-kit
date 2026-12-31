@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import socket
+import socketserver
 import ssl
 import threading
 import time
@@ -82,6 +83,10 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
     request_queue_size = 128  # 并发用例一下子来几十个连接，默认 5 个会被拒
+
+    def server_bind(self):  # 标准库这里会反查本机域名，macOS 上一次要等好几秒，用不着
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         threading.Thread(target=self.process_request_thread, args=(request, client_address), daemon=True, name=OWN).start()
