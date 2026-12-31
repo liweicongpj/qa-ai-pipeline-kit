@@ -98,6 +98,45 @@ def regress_status(ws: Ws, rnd: str) -> tuple[list[dict], dict, list[str]]:
     return rows, cnt, probs
 
 
+def compare_rounds(old: list[dict], new: list[dict]) -> dict[str, list[dict]]:
+    """两轮回归清单逐条比（按“来源”对应：R002-T03、旧用例 文件#编号）。每条带上一轮的结果；测试点文字改过的标出来。"""
+    was = {r.get("来源", ""): r for r in old if r.get("来源")}
+    bad = ("失败", "阻塞")
+    res = {"变坏": [], "修好": [], "两版都没过": [], "上版测过这版没测": [], "这版清单里没有": []}
+    for r in new:
+        o = was.pop(r.get("来源", ""), None)
+        if not o:
+            continue
+        a, b = o.get("结果", "").strip(), r.get("结果", "").strip()
+        row = {**r, "上版": a, "这版": b or "没填", "改过": o.get("测试点", "") != r.get("测试点", "")}
+        if b in bad:
+            if a == "通过":
+                res["变坏"].append(row)
+            elif a in bad:
+                res["两版都没过"].append(row)
+        elif b == "通过":
+            if a in bad:
+                res["修好"].append(row)
+        elif a == "通过" or a in bad:
+            res["上版测过这版没测"].append(row)
+    res["这版清单里没有"] = [{**o, "上版": o.get("结果", ""), "这版": "不在清单里", "改过": False} for o in was.values() if o.get("结果", "").strip() in ("通过", *bad)]
+    return res
+
+
+def compare_lines(base: str, d: dict[str, list[dict]]) -> list[str]:
+    lines = [f"## 和 {base} 逐条比", "", f"上版好、这版坏 {len(d['变坏'])} 条；修好 {len(d['修好'])} 条；两版都没过 {len(d['两版都没过'])} 条；"
+             f"上版测过、这版没测 {len(d['上版测过这版没测'])} 条；上版测过、不在这版清单里 {len(d['这版清单里没有'])} 条。", ""]
+    titles = (("变坏", "上版好、这版坏（先看这些）"), ("上版测过这版没测", "上版测过、这版没测（坏没坏不知道）"),
+              ("这版清单里没有", "上版测过、不在这版清单里（按模块或风险等级筛掉的，或测试点作废了）"), ("两版都没过", "两版都没过"), ("修好", "修好了"))
+    for key, title in titles:
+        if d[key]:
+            lines += [f"### {title}", "", "| 来源 | 测试点 | 上版 | 这版 | 缺陷编号 |", "|---|---|---|---|---|"]
+            lines += [f"| {r.get('来源', '')} | {r.get('测试点', '')}{'（测试点改过）' if r['改过'] else ''} | {r['上版']} | {r['这版']} | {r.get('缺陷编号', '')} |"
+                      for r in d[key][:100]]
+            lines += ([f"| …… | 还有 {len(d[key]) - 100} 条 | | | |"] if len(d[key]) > 100 else []) + [""]
+    return lines
+
+
 def cmd_regress(args) -> int:
     ws = ws_from_args(args)
     rounds = ws.state.setdefault("regress", {})
@@ -196,14 +235,25 @@ def cmd_regress(args) -> int:
     for r in rows:
         b = by_mod.setdefault(r.get("模块") or "（没标）", {k: 0 for k in (*EXEC_RESULTS, "没填")})
         b[r.get("结果") if r.get("结果") in EXEC_RESULTS else "没填"] += 1
-    prev = [x for x in rounds if x != rnd and regress_file(ws, x).exists() and rounds[x].get("created", "") < rounds.get(rnd, {}).get("created", "")]
+    base = getattr(args, "base", None)
+    if base and (base == rnd or not regress_file(ws, base).exists()):
+        out(f"要比的那一轮 {base} 没有回归清单。有的：{'、'.join(x for x in rounds if x != rnd) or '（没有别的轮次）'}")
+        return 1
+    # 按 created 排：以前按字典里的先后取最后一个，重新拼过清单（--force）的旧轮次会排错
+    prev = [base] if base else sorted((x for x in rounds if x != rnd and regress_file(ws, x).exists()
+                                       and rounds[x].get("created", "") < rounds.get(rnd, {}).get("created", "")), key=lambda x: rounds[x].get("created", ""))
     lines = [f"# 版本回归报告：{rnd}", "", f"生成时间：{now_iso()}", "",
              f"共 {total} 条：通过 {cnt['通过']}，失败 {cnt['失败']}，阻塞 {cnt['阻塞']}，未测 {cnt['未测']}，没填 {cnt['没填']}；"
              f"通过率 {pct(cnt['通过'], total)}；自动化覆盖 {sum(bool(r.get('自动化用例')) for r in rows)} 条。", ""]
     if prev:
-        _, pc, _ = regress_status(ws, prev[-1])
+        old_rows, pc, _ = regress_status(ws, prev[-1])
         ptotal = sum(pc.values())
         lines += [f"上一轮 {prev[-1]}：通过率 {pct(pc['通过'], ptotal)}（{pc['通过']}/{ptotal}）。", ""]
+        cmp = compare_rounds(old_rows, rows)
+        lines += compare_lines(prev[-1], cmp)
+    vs = sorted(f.parent.glob("版本对比_*/差异.md"))
+    if vs:
+        lines += ["两版同跑的接口差异（用例没断言到的变化也在里面）：" + "、".join(ws.rel(x) for x in vs), ""]
     lines += ["## 按模块", "", "| 模块 | 通过 | 失败 | 阻塞 | 未测 | 没填 |", "|---|---|---|---|---|---|"]
     lines += [f"| {m} | {b['通过']} | {b['失败']} | {b['阻塞']} | {b['未测']} | {b['没填']} |" for m, b in sorted(by_mod.items())]
     fails = [r for r in rows if r.get("结果") in ("失败", "阻塞")]
@@ -214,6 +264,9 @@ def cmd_regress(args) -> int:
     rounds.setdefault(rnd, {}).update({"checked": now_iso(), **cnt})
     ws.save()
     out(f"{rnd}：" + "，".join(f"{k} {v}" for k, v in cnt.items()) + f"。回归报告：{f.parent / '回归报告.md'}")
+    if prev:
+        out(f"和 {prev[-1]} 逐条比：上版好、这版坏 {len(cmp['变坏'])} 条" + (f"（{'、'.join(r['来源'] for r in cmp['变坏'][:8])}{'…' if len(cmp['变坏']) > 8 else ''}）" if cmp["变坏"] else "") +
+            f"，修好 {len(cmp['修好'])} 条，上版测过这版没测 {len(cmp['上版测过这版没测']) + len(cmp['这版清单里没有'])} 条")
     if probs:
         out("还没填完：" + "；".join(probs))
         return 1

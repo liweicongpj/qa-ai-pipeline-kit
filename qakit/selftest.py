@@ -26,6 +26,9 @@ from .access import cmd_access, cmd_exec, cmd_impact
 from .autotest import cmd_autotest
 from .metrics import cmd_metrics
 from .regress import cmd_regress, regress_file, write_regress
+from .browser import find_browser
+from .client import cmd_client, req_points
+from .compare import cmd_compare, diff_dir
 from .status import daily, onboarding
 from .start import cmd_init, cmd_target
 
@@ -592,9 +595,94 @@ def cmd_selftest(args) -> int:
                 r["结果"], r["缺陷编号"] = ("失败", "D001") if "抽奖" in r["测试点"] else ("通过", "")
         write_regress(f, "v1", rows, "拼出时间：自检")
         ok = cmd_regress(ns(action="check", round="v1", modules=None, level=None, reqs=None, cases=None, target=None, start=False, force=False)) == 0
+        # 再来一轮：上版通过、这版失败的要逐条列出来
+        rg = lambda **kw: ns(**{"round": "v2", "modules": None, "level": None, "reqs": None, "cases": None, "target": None, "start": False, "force": False, **kw})
+        time.sleep(1.1)  # 轮次按建的时间（精确到秒）排先后
+        assert cmd_regress(rg(action="new", reqs="R001", cases=[str(cases)])) == 0
+        _, rows2 = read_table(regress_file(Ws(root), "v2"))
+        for r in rows2:
+            r["结果"], r["缺陷编号"] = ("失败", "D001") if "买鱼竿" in r["测试点"] else ("通过", "")
+        write_regress(regress_file(Ws(root), "v2"), "v2", rows2, "拼出时间：自检")
+        r, txt = quiet(lambda: cmd_regress(rg(action="check")))
+        rep = read(regress_file(Ws(root), "v2").parent / "回归报告.md")
+        assert r == 0 and "和 v1 逐条比：上版好、这版坏 1 条" in txt and "修好 1 条" in txt and "### 上版好、这版坏" in rep, txt
         (root / "autotest" / "tests" / "test_zz_reg.py").unlink()
         return ok and "通过率" in read(f.parent / "回归报告.md") and not any("版本回归 v1" in x for x in daily(Ws(root)))
     step("版本回归：定稿测试点 + 旧 Excel 用例拼回归清单 → 自动化部分自动填结果 → 手工填完 → 回归报告", regress_flow)
+
+    def compare_flow():
+        # 新版改了两处：双倍封顶 3 倍变 2 倍（有用例断言，会失败）；买鱼竿顺手把塘级加了 1（没有用例断言，只有逐个比返回才看得出来）
+        src = read(EXAMPLE / "server.py")
+        a, b = "DOUBLE_CAP_FEE_MULT = 3", '        acc["rod"] = tier\n'
+        assert src.count(a) == 1 and src.count(b) == 1, "示例服务改过了，这项自检要跟着改"
+        write(tmp / "新版" / "server.py", src.replace(a, "DOUBLE_CAP_FEE_MULT = 2").replace(b, b + '        acc["pond_level"] += 1\n'))
+        t = Ws(root).target("default")[1]
+        cp = lambda **kw: ns(**{"versions": [], "target": None, "start": False, "url": None, "cwd": None, "cmdline": None, "rev": None, "repeat": 2,
+                                "k": "shop_rules or double_settle_cap or concurrent or replay", "force": False, "ignore": None, "exit_code": False, **kw})
+        r, txt = quiet(lambda: cmd_compare(cp(action="record", versions=["v1.2"], start=True)))
+        assert r == 0 and "第 2 遍：用例 4 个，失败 0 个" in txt, txt
+        r, txt = quiet(lambda: cmd_compare(cp(action="record", versions=["v1.3"], cmdline=t["start_cmd"].replace(str(EXAMPLE / "server.py"), str(tmp / "新版" / "server.py")))))
+        assert r == 0 and "失败 1 个" in txt, txt
+        try:
+            cmd_compare(cp(action="record", versions=["v1.2"], start=True))
+            raise AssertionError("录过的版本没拦，会被盖掉")
+        except QaError as e:
+            assert "--force" in str(e), e
+        r, txt = quiet(lambda: cmd_compare(cp(action="diff", versions=["v1.2", "v1.3"], exit_code=True)))
+        assert r == 1 and "上版好这版坏的用例 1 个" in txt, txt
+        d = diff_dir(Ws(root), "v1.2", "v1.3")
+        items = json.loads(read(d / "差异.json"))["items"]
+        got = {(g["kind"], g["where"], g["path"]) for g in items}
+        assert ("上版好、这版坏", "test_double_settle_cap", "") in got and ("值变了", "POST /shop/buy", "account.pond_level") in got, got
+        assert not [g for g in items if "time" in g["path"] or "operation_id" in g["path"] or g["path"] in ("ok", "now")], got  # 流水号、时间、并发先后不算变化
+        assert "regress/*/录制/" in read(root / ".gitignore") and not run(["git", "ls-files", "regress/v1.2"], cwd=root).stdout.strip()
+        assert any("版本对比 v1.2 → v1.3" in x for x in daily(Ws(root)))
+        head = "| 编号 | 结论 | 依据 | 建议下一步 |\n|---|---|---|---|\n"
+        cfg = json.loads(read(root / CONFIG))
+        cfg["models"]["归因"] = {"provider": "mock", "seed": "归", "replies": {"compare": [
+            head + "| V01 | 这版要改的 | 新版就是这样 | |\n", head + f"| V01～{items[-1]['no']} | 没人提过 | 需求里没写 | 问开发 |\n"]}}
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        r, txt = quiet(lambda: cmd_prompt(ns(name="compare", req=None, run=None, force=False, target=None)))
+        assert r == 0 and "account.pond_level" in txt and "没人提过" in txt and "{{" not in txt, txt
+        r, txt = quiet(lambda: cmd_gen(ns(what="compare", req=None, run="v1.2..v1.3", model="归因", force=False)))
+        assert r == 0 and txt.count("检查发现") == 1 and "没人提过" in read(d / "差异归因.md"), txt  # 漏了条目、没写依据：发回去改
+        return not any("版本对比" in x for x in daily(Ws(root)))
+    step("版本对比：同一套用例录新旧两版 → 没断言到的变化也比得出来、随机数和并发先后不算 → AI 分出没人提过的，漏了的发回去改", compare_flow)
+
+    def client_flow():
+        # 两版网页：旧版点了到账，新版只弹提示、钱没到
+        page = ("<!doctype html><meta charset=utf-8><button id=go>领取</button><p id=say></p><script>let gold=0;window.__game=()=>gold;"
+                "go.onclick=()=>{say.textContent='领了 +80';gold+=%d}</script>")
+        for v, n in (("旧包", 80), ("新包", 0)):
+            write(tmp / v / "index.html", page % n)
+        w = Ws(root)
+        rid = w.req_dirs()[0].name.split("-")[0]
+        no = req_points(w, rid)[0][0]["no"]
+        c = lambda **kw: ns(**{"cases": [], "serve": None, "url": None, "engine": None, "size": None, "browser": None, "version": None, "repeat": 1,
+                               "base": None, "steps": None, "query": None, "wait": 0, "exit_code": True, **kw})
+        if not find_browser():
+            return out("     这台机器没有 Chrome 或 Edge：客户端执行这一步没测到")
+        r, txt = quiet(lambda: cmd_client(c(action="set", serve=str(tmp / "旧包"), engine="dom", size="400x300")))
+        assert r == 0, txt
+        r, txt = quiet(lambda: cmd_prompt(ns(name="client", req=rid, run=None, force=False, target=None)))
+        assert r == 0 and "{{" not in txt and "client look" in txt, txt
+        write(root / "client" / "values.js", "window.__qaValues = () => ({gold: window.__game()});\n")
+        case = {"title": "点一次就到账", "points": [f"{rid} {no}"], "steps": [{"do": "read", "as": "点之前"}, {"do": "tap", "text": "领取"}]}
+        f = root / "client" / "cases" / "C01-领取.json"
+        write(f, json.dumps(case, ensure_ascii=False))
+        try:
+            cmd_client(c(action="run"))
+            raise AssertionError("一个检查都没有的用例没拦")
+        except QaError as e:
+            assert "一个检查都没有" in str(e), e
+        case["steps"] += [{"do": "check", "why": "有提示", "see": "领了 +*"}, {"do": "check", "why": "真的到账 80", "value": "gold", "since": "点之前", "changed_by": 80, "within": 0.5}]
+        write(f, json.dumps(case, ensure_ascii=False))
+        r, txt = quiet(lambda: cmd_client(c(action="run", version="v1.2")))
+        assert r == 0 and "通过 1" in txt, txt
+        r, txt = quiet(lambda: cmd_client(c(action="run", version="v1.3", serve=str(tmp / "新包"))))
+        assert r == 1 and "上次好、这次坏：C01" in txt and "该变 80" in txt, txt
+        return True
+    step("客户端执行：打开网页真的去点 → 提示弹了但钱没到账，判没过；和上一版比出上版好这版坏；没有检查的用例不让跑", client_flow)
 
     def direct_flow():
         import sys as _sys

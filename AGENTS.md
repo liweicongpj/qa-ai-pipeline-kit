@@ -28,7 +28,7 @@
 - 知识库改动提交前（`wiki commit` 之前）
 - 测试点审核：结论、否决原因、修改、补充，全部由用户定，你只能照用户说的记
 - 接口用例清单：用户确认后才写代码
-- 失败归因：用户确认后才登记缺陷
+- 失败归因、版本对比的差异归因：用户确认后才登记缺陷
 - 缺陷是否“被最终测试点覆盖”
 - 模型对比的盲审：用户填完审核表之前，不要透露哪个方案是哪个模型
 - 装软件、调用要花钱的模型接口、改被测项目代码、动工作区以外的文件：先问
@@ -63,7 +63,7 @@
 | 手工执行记录 | `python qa.py exec R001 --round v1.0` |
 | 按代码改动推荐回归范围（完整代码权限） | `python qa.py impact --range v1.2..v1.3`（SVN：`--range 1200:1250`） |
 | 按单测试：一张单子 + 它的代码改动（Git / SVN / 补丁文件） | `python qa.py ticket new "标题" --id BUG-123 --from 单子.md`（或 `--rev 修订`、`--diff 补丁`）→ 核对单号和修订 → `gen testpoints R00X` → `review` → `accept`；又有新提交 `ticket refresh R00X`，看覆盖 `ticket show R00X` |
-| 交给 AI 的任务说明 | `python qa.py prompt <wiki-build [--module 模块] / wiki-update / clarify R001 / testpoints R001 / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / tests-fix / triage / feedback>` |
+| 交给 AI 的任务说明 | `python qa.py prompt <wiki-build [--module 模块] / wiki-update / clarify R001 / testpoints R001 / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / tests-fix / triage / compare / client R001 / feedback>` |
 | 模块清单（统一模块名、整理进度） | `python qa.py modules`；需求涉及哪些模块：`python qa.py req modules R001 [--set 模块1,模块2]` |
 | 知识库检查 / 提交 / 待确认清单 | `python qa.py wiki check` / `python qa.py wiki commit -m "说明"` / `python qa.py wiki todo` |
 | 项目仓库（自动上传） | `python qa.py remote set <私有仓库地址>`；第一次登录 `python qa.py sync`（在用户自己的终端里运行） |
@@ -73,9 +73,11 @@
 | 定稿后新规则并进知识库 | `python qa.py prompt wiki-merge R001` → 人审 → `wiki commit --merged R001`；没有新规则 `python qa.py req merged R001` |
 | 需求原文改了 | `python qa.py req refresh R001 [--from 新文件]` → `prompt req-change R001` → `review` → `accept` |
 | 配置出来或改了，校对测试点 | `python qa.py prompt cfg-check R001` → 人确认 → `python qa.py req cfg-checked R001` |
-| 版本回归 | `python qa.py regress new v1.3 [--modules …] [--level 高,中] [--cases 旧用例.xlsx]` → `regress run v1.3 --start` → 手工填完 → `regress check v1.3` |
+| 版本回归 | `python qa.py regress new v1.3 [--modules …] [--level 高,中] [--cases 旧用例.xlsx]` → `regress run v1.3 --start` → 手工填完 → `regress check v1.3`（和上一轮逐条比，列出上版好这版坏的；`--base` 指定和哪轮比） |
+| 版本对比（上版好、这版坏） | 同一套接口用例录两版：`python qa.py compare record v1.2 --start [--cwd 旧版代码 / --cmd 启动命令 / --url 地址]`、`compare record v1.3 --start` → `compare diff v1.2 v1.3` → `prompt compare`（或 `gen compare`）分出没人提过的 → 人确认 → `defect new` |
+| 客户端执行（点界面、截图、核对） | `python qa.py client set --engine cocos --serve <网页包文件夹> --size 844x390` → `prompt client R001`（AI 边看边写用例，先列给用户挑）→ `client run C01 --repeat 3`；换一版跑 `client run --serve <另一版> --version v1.3`，报告里写和上次比；写用例时用 `client look` |
 | 模块耦合 | `python qa.py coupling [R001]`、两两组合 `python qa.py combos <因素表>` |
-| 直接调模型做某一步（不用 AI 工具；网页、钩子、Jenkins 都走这里） | `python qa.py gen <testpoints R001 / wiki-build / wiki-update / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / tests-fix / triage / feedback / wiki-lint> [--model 模型1,模型2]` |
+| 直接调模型做某一步（不用 AI 工具；网页、钩子、Jenkins 都走这里） | `python qa.py gen <testpoints R001 / wiki-build / wiki-update / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / tests-fix / triage / compare / feedback / wiki-lint> [--model 模型1,模型2]` |
 | 模型对比 | `python qa.py bench testpoints R001 --models a,b,c` → 盲审 → `bench report R001` |
 | 模型清单 / 试调 | `python qa.py models` / `python qa.py models --test <模型>` |
 | 被测服务 | `python qa.py target list` / `python qa.py target set <名字> --url ... --start ...` |

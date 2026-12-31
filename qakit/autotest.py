@@ -158,16 +158,17 @@ def run_failures(ws: Ws, run: dict) -> list[dict]:
     return [r for r in junit_results(ws.root / run["dir"] / "junit.xml") if r["status"] == "失败"]
 
 
-def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, nodes: list[str] | None = None) -> dict:
+def run_pytest(ws: Ws, tname: str, t: dict, junit: Path, kexpr: str | None, nodes: list[str] | None = None,
+               env: dict | None = None, extra: list[str] | None = None) -> dict:
     tests_dir = ws.auto / t["tests"]
-    cmd = [sys.executable, "-m", "pytest", *(nodes or [str(tests_dir)]), "-q", "-p", "no:cacheprovider", "--rootdir", str(ws.auto), "--junitxml", str(junit)]
+    cmd = [sys.executable, "-m", "pytest", *(nodes or [str(tests_dir)]), "-q", "-p", "no:cacheprovider", "--rootdir", str(ws.auto), "--junitxml", str(junit), *(extra or [])]
     if kexpr:
         cmd += ["-k", kexpr]
     if tname == "default" and len(ws.cfg["targets"]) > 1:
         cmd += [f"--ignore={ws.auto / x['tests']}" for n, x in ws.cfg["targets"].items() if n != "default" and x.get("tests", "").startswith("tests/")]
     # 不写编译缓存：Python 只按“文件大小 + 修改时间（精确到秒）”判断缓存过没过期，
     # 一秒内改了用例或不变量、长度又刚好没变，就会跑到旧代码
-    r = run(cmd, cwd=ws.auto, env=sub_env({"QA_TARGET_URL": t["base_url"], "QA_TARGET": tname, "PYTHONDONTWRITEBYTECODE": "1"}), timeout=3600)
+    r = run(cmd, cwd=ws.auto, env=sub_env({"QA_TARGET_URL": t["base_url"], "QA_TARGET": tname, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}), timeout=3600)
     res = {"exit": r.returncode, "tests": [], "failed": [], "kinds": {}, "xfailed": [], "xpassed": [], "skipped": [],
            "output": (r.stdout or "") + (r.stderr or "")}
     if junit.exists():

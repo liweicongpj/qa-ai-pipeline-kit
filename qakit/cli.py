@@ -17,6 +17,8 @@ from .access import cmd_access, cmd_exec, cmd_impact
 from .autotest import cmd_autotest
 from .metrics import cmd_metrics, cmd_modules
 from .regress import cmd_regress
+from .client import cmd_client
+from .compare import cmd_compare
 from .status import cmd_next, cmd_status
 from .start import cmd_doctor, cmd_init, cmd_setup, cmd_target, cmd_use
 from .selftest import cmd_check, cmd_selftest
@@ -84,7 +86,7 @@ def main(argv=None) -> int:
     p.add_argument("name", help="、".join(PROMPTS))
     p.add_argument("req", nargs="?", help="需求编号（clarify、testpoints、wiki-merge 必填，tests-plan 可选）")
     p.add_argument("--target", help="被测服务（tests-plan / tests-write 用）")
-    p.add_argument("--run", help="triage 用：指定哪次运行（运行目录名，如 20261126-212022），默认最近一次没归因的")
+    p.add_argument("--run", help="triage 用：指定哪次运行（运行目录名，如 20261126-212022），默认最近一次没归因的；compare 用：哪两版，如 v1.2..v1.3")
     p.add_argument("--module", help="wiki-build 用：只整理这些模块，逗号分隔")
     p.add_argument("--no-clarify", action="store_true", help="testpoints 用：不做需求澄清直接出（小改动）")
     p.add_argument("--force", action="store_true")
@@ -92,7 +94,7 @@ def main(argv=None) -> int:
     p.add_argument("what", choices=list(STEPS), help="、".join(STEPS))
     p.add_argument("req", nargs="?", help="需求编号（clarify、testpoints、wiki-merge、req-change、cfg-check 必填，tests-plan 可选）")
     p.add_argument("--model", help="模型名，逗号分隔可写多个（前一个失败用下一个）；默认用 qa.config.json 的 stage_models")
-    p.add_argument("--run", help="triage 用：指定哪次运行，默认最近一次没归因的")
+    p.add_argument("--run", help="triage 用：指定哪次运行，默认最近一次没归因的；compare 用：哪两版，如 v1.2..v1.3")
     p.add_argument("--target", help="tests-plan / tests-write 用：被测服务")
     p.add_argument("--module", help="wiki-build 用：只整理这些模块，逗号分隔")
     p.add_argument("--review", action="store_true", help="testpoints 用：生成后马上出审核表（自动流转时用）")
@@ -208,8 +210,38 @@ def main(argv=None) -> int:
     p.add_argument("--reqs", help="new：只要这些需求，例如 R001,R003")
     p.add_argument("--cases", nargs="*", help="new：把以前写的用例表（Excel / CSV）也拼进来")
     p.add_argument("--target", help="run：被测服务")
+    p.add_argument("--base", help="check：和哪一轮逐条比，默认上一轮")
     p.add_argument("--start", action="store_true", help="run：服务没在跑时临时启动，跑完关掉")
     p.add_argument("--force", action="store_true")
+    p = sp.add_parser("compare", help="版本对比：record 录一个版本 / diff 比两个版本 / list")
+    p.add_argument("action", choices=["record", "diff", "list"])
+    p.add_argument("versions", nargs="*", help="record：版本名；diff：旧版本 新版本")
+    p.add_argument("--target", help="record：被测服务")
+    p.add_argument("--start", action="store_true", help="record：由框架启动这个版本的服务，每跑一遍重启一次")
+    p.add_argument("--url", help="record：这个版本的地址（和配置里的不同时）")
+    p.add_argument("--cwd", help="record：在哪个文件夹里启动（旧版代码的文件夹），带上就等于 --start")
+    p.add_argument("--cmd", dest="cmdline", help="record：这个版本的启动命令（和配置里的不同时），带上就等于 --start")
+    p.add_argument("--rev", help="record：代码修订（服务不是框架启动、自己知道是哪个修订时写）")
+    p.add_argument("--repeat", type=int, default=2, help="record：同一版跑几遍，默认 2（自己都不一样的不算变化）")
+    p.add_argument("-k", help="record：只跑名字匹配的用例")
+    p.add_argument("--force", action="store_true", help="record：重录（旧的录制会删掉）")
+    p.add_argument("--ignore", help="diff：不比的字段名，逗号分隔（会记进配置，下次也不比）")
+    p.add_argument("--exit-code", action="store_true", help="diff：有上版好这版坏的用例时退出码为 1（Jenkins 用）")
+    p = sp.add_parser("client", help="客户端执行：set 客户端在哪 / look 打开看一眼 / run 跑用例 / list")
+    p.add_argument("action", choices=["set", "look", "run", "list"])
+    p.add_argument("cases", nargs="*", help="look / run：用例编号，例如 C01；run 不写就全跑")
+    p.add_argument("--serve", help="网页包的文件夹（框架临时开成本机网页）；run 带上就是换一版来跑")
+    p.add_argument("--url", help="客户端的网址（已经有地方在跑的）")
+    p.add_argument("--engine", choices=["cocos", "dom"], help="set：cocos（Cocos Creator 3.x 网页包）或 dom（普通网页）")
+    p.add_argument("--size", help="set：画面大小，例如 844x390")
+    p.add_argument("--browser", help="set：浏览器程序的位置，默认自己找 Chrome、Edge")
+    p.add_argument("--version", help="run：这是哪个版本，写进报告")
+    p.add_argument("--repeat", type=int, default=1, help="run：每条跑几遍，看稳不稳")
+    p.add_argument("--base", help="run：和哪次（版本名或运行目录名）比，默认每条用例的上一次")
+    p.add_argument("--steps", type=int, help="look：只走用例的前几步")
+    p.add_argument("--query", help="look：网址后面带的参数，例如 ?speed=20")
+    p.add_argument("--wait", type=float, default=3, help="look：不带用例时，打开后等几秒再看")
+    p.add_argument("--exit-code", action="store_true", help="run：有没通过的时退出码为 1（Jenkins 用）")
     sp.add_parser("check", help="扫描密钥、AppID、云环境 ID")
     sp.add_parser("selftest", help="框架自检（临时文件夹里走一遍示例，不碰你的工作区）")
     args = ap.parse_args(argv)
@@ -222,7 +254,7 @@ def main(argv=None) -> int:
                "metrics": cmd_metrics, "modules": cmd_modules, "coupling": cmd_coupling, "combos": cmd_combos,
                "access": cmd_access, "exec": cmd_exec, "impact": cmd_impact, "remote": cmd_remote, "sync": cmd_sync,
                "corpus": cmd_corpus, "index": cmd_index, "search": cmd_search, "cfg": cmd_cfg, "history": cmd_history,
-               "embed": cmd_embed, "regress": cmd_regress,
+               "embed": cmd_embed, "regress": cmd_regress, "compare": cmd_compare, "client": cmd_client,
                "check": cmd_check, "selftest": cmd_selftest}[args.cmd]
     try:
         return handler(args)

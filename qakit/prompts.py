@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 
 
 PROMPTS = ("wiki-build", "wiki-update", "wiki-merge", "wiki-lint", "clarify", "testpoints", "req-change", "cfg-check", "api-doc", "tests-plan", "tests-write",
-           "tests-fix", "triage", "feedback")
+           "tests-fix", "triage", "compare", "client", "feedback")
+TOOL_ONLY = ("client",)  # 要打开客户端、看截图，边看边写：只给 AI 工具用，不能直接调模型（gen）
 
 
 def req_values(ws: Ws, rid: str) -> dict:
@@ -292,6 +293,29 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
         kinds = {f["id"]: f"（框架按报错分的类：{f['kind']}）" for f in run_failures(ws, lr)}
         v.update({"run_dir": lr["dir"], "failed": "\n".join(f"- {x}{kinds.get(x, '')}" for x in lr["failed"]), "target": lr.get("target", "default"),
                   "note": triage_note(ws, lr), "run": lr})
+    if name == "compare":
+        import json  # noqa: E402
+        from . import compare  # noqa: E402  上层模块，在函数里导入免得循环
+        which = getattr(args, "run", None)
+        c = compare.pick(ws, which)
+        if not c or not (ws.root / c["dir"] / compare.DATA).exists():
+            raise StepSkip(f"找不到这次对比：{which}（写成 v1.2..v1.3）" if which else "没有要归因的版本对比（都归因过了，或还没比过："
+                           f"{qa_cmd()} compare record / compare diff）。", 1 if which else 0)
+        data = json.loads(read(ws.root / c["dir"] / compare.DATA))
+        if not data["items"]:
+            raise StepSkip(f"{c['old']} → {c['new']} 没有不一样的地方，不用归因。", 0)
+        v.update({"run_dir": c["dir"], "old": c["old"], "new": c["new"], "diffs": compare.items_text(data), "data": data,
+                  "commits": compare.commits_text(ws, data), "verdicts": " / ".join(compare.VERDICTS)})
+    if name == "client":
+        if not req:
+            raise StepSkip(f"要指定需求编号：{qa_cmd()} prompt client R001")
+        c = ws.cfg.get("client") or {}
+        if not (c.get("serve") or c.get("url")):
+            raise StepSkip(f"还没说客户端在哪：{qa_cmd()} client set --engine cocos --serve <网页包文件夹>（或 --url 地址）")
+        d = ws.req_dir(req)
+        if not any((d / f).exists() for f in ("最终测试点.md", "测试点.md")):
+            raise StepSkip(f"{req} 还没有测试点，先 {qa_cmd()} prompt testpoints {req}")
+        v.update(req_values(ws, req), client=c.get("serve") or c["url"])
     if name == "feedback":
         items, ids = feedback_items(ws)
         if not items:

@@ -27,10 +27,10 @@ import qa_models
 
 from .common import PART, QaError, bigrams, fit_parts, md_cells, md_sep, now_iso, out, qa_cmd, read, render, run, stamp, strip_fence, sub_env, today, write
 from .workspace import Ws, run_hook, ws_from_args
-from .corpus import LINK_PAGE, all_links, in_req_dir, index_path, link_page_rows, open_index, retrieved_context
+from .corpus import LINK_PAGE, all_links, in_req_dir, index_path, link_page_rows, open_index, req_excluded, retrieved_context
 from .wiki import OBSOLETE, coupling_gaps, coupling_text, module_catalog, obsolete_bad_rows, wiki_check
 from .reqs import coverage_problems, make_review, parse_points, pending_change
-from .prompts import PROMPTS, StepSkip, prompt_values
+from .prompts import PROMPTS, TOOL_ONLY, StepSkip, prompt_values
 from .gen import build_req_prompt, build_triage_prompt, log_call, usage_line, wiki_context
 from .ingest import redact_text
 from .autotest import FIXABLE
@@ -44,6 +44,7 @@ STEPS = {
     "clarify": {"mode": "single", "title": "列待确认问题（需求澄清）"},
     "testpoints": {"mode": "single", "title": "生成测试点"},
     "triage": {"mode": "single", "title": "失败归因"},
+    "compare": {"mode": "single", "title": "版本对比的差异归因"},
     "wiki-lint": {"mode": "single", "title": "知识库内容检查"},
     "wiki-build": {"mode": "files", "title": "整理知识库", "allow": lambda v: XREF_ALLOW if v.get("xref") else WIKI_ALLOW, "deny": WIKI_DENY},
     "wiki-update": {"mode": "files", "title": "按资料变化更新知识库", "allow": WIKI_ALLOW, "deny": WIKI_DENY},
@@ -59,7 +60,7 @@ STEPS = {
     "tests-write": {"mode": "files", "title": "写接口用例代码", "allow": lambda v: [f"{v['tests_dir']}/*.py", "autotest/invariants.py", "autotest/tools/*"]},
     "tests-fix": {"mode": "files", "title": "按运行报错修接口用例", "allow": lambda v: [f"{v['tests_dir']}/*.py", "autotest/invariants.py", "autotest/tools/*"]},
 }
-assert set(STEPS) == set(PROMPTS)
+assert set(STEPS) == set(PROMPTS) - set(TOOL_ONLY)
 
 TOOLS = [
     {"name": "search", "description": "在资料索引里检索：策划文档、以前做过的需求和最终测试点（kind=doc，默认）、配置表（config）、历史缺陷（defect）。"
@@ -693,6 +694,17 @@ def clip_tail(text: str, n: int) -> str:
 def build_context(ws: Ws, step: str, v: dict) -> str:
     """把这一步要用的资料放进提示词。模型能调工具时还可以自己再查。"""
     mods = [m for m in re.split(r"[、,，]", v.get("modules", "")) if m and "没标模块" not in m]
+    if step == "compare":
+        from .wiki import suggest_modules  # noqa: E402
+        query = v["diffs"] + "\n" + v["commits"][:4000]
+        reqs = []
+        for d in reversed(ws.req_dirs()):  # 新的需求在前：这版要改什么，多半写在最近的需求里
+            m = ws.req_meta(d.name.split("-")[0])
+            if not req_excluded(m):
+                f = next((d / n for n in ("最终测试点.md", "需求.md") if (d / n).exists()), None)
+                reqs.append(f"### {d.name}" + (f"（{'、'.join(m.get('modules') or [])}）" if m.get("modules") else "") + (f"\n\n{clip(read(f), 3000)}" if f else ""))
+        wiki, _ = wiki_context(ws, query, [m for m, _, _ in suggest_modules(ws, query)][:4], budget=40000)
+        return PART.join([f"## 两版之间的提交\n\n{v['commits']}", f"## 需求（新的在前）\n\n{clip(chr(10).join(reqs), 40000) or '（没有）'}", f"## 知识库\n\n{wiki}"])
     if step in ("wiki-build", "wiki-update", "wiki-merge", "feedback", "wiki-lint"):
         if step == "wiki-build":
             if v.get("xref"):
@@ -973,6 +985,9 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
             probs.append("没解析出测试点表格：表头要照模板（编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证），每行一条")
         probs += bad_wiki_refs(ws, read(written[0]))
         probs += coverage_problems(ws, v["req"], written[0])
+    elif step == "compare":
+        from .compare import verdict_problems  # noqa: E402  上层模块，在函数里导入免得循环
+        probs += verdict_problems(read(written[0]), v["data"])
     elif step == "clarify":
         probs += clarify.problems(read(written[0]))
     elif step in ("wiki-build", "wiki-update", "wiki-merge", "feedback"):
@@ -1202,6 +1217,9 @@ def write_single(ws: Ws, step: str, v: dict, label: str, r: qa_models.Result) ->
     elif step == "triage":
         p = ws.root / v["run_dir"] / "归因.md"
         write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)}。要人确认 -->\n\n" + body)
+    elif step == "compare":
+        p = ws.root / v["run_dir"] / "差异归因.md"
+        write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)}。要人确认 -->\n\n" + body)
     else:  # wiki-lint
         p = ws.root / "metrics" / f"知识库检查_{stamp()}.md"
         write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}。只列清单，改哪些由人定 -->\n\n" + body)
@@ -1396,6 +1414,13 @@ def after_step(ws: Ws, step: str, v: dict, ok: bool, written: list[Path], args) 
             out(f"下一步：{qa_cmd()} review {v['req']}，请人审核。")
     elif step == "triage" and written:
         out(f"已写 {rels[0]}。请人确认，真缺陷用 {qa_cmd()} defect new 登记。")
+    elif step == "compare" and written:
+        from .compare import verdict_rows  # noqa: E402  上层模块，在函数里导入免得循环
+        cnt = {}
+        for k, (x, _) in verdict_rows(read(written[0])).items():
+            cnt.setdefault(x, []).append(k)
+        out(f"已写 {rels[0]}：" + "；".join(f"{k} {len(x)} 处（{'、'.join(x[:12])}{'…' if len(x) > 12 else ''}）" for k, x in cnt.items()))
+        out(f"请人确认：“没人提过”的是重点怀疑的回归缺陷，确认是改坏了的用 {qa_cmd()} defect new 登记；“这版要改的”也看一眼依据对不对。")
     elif step == "wiki-lint" and written:
         out(f"检查清单：{rels[0]}。改哪些由人定。")
     elif step in ("wiki-build", "wiki-update", "wiki-merge", "feedback") and written:

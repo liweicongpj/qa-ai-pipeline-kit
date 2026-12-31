@@ -131,6 +131,10 @@ def daily(ws: Ws) -> list[str]:
             _, cnt, probs = regress_status(ws, rnd)
             if probs:
                 todo.append(f"版本回归 {rnd}：{probs[0]} → 填 regress/{safe_name(rnd)}/回归清单.md，再 {qa_cmd()} regress check {rnd}")
+    from . import compare  # noqa: E402
+    for c in compare.pending(ws):
+        todo.append(f"版本对比 {c['old']} → {c['new']} 有 {c['items']} 处不一样还没归因" + (f"（上版好这版坏的用例 {c['broke']} 个）" if c.get("broke") else "") +
+                    f" → {qa_cmd()} prompt compare --run {c['old']}..{c['new']}")
     for tname in ws.cfg["targets"]:  # 接口没出时先写的用例骨架：接口文档到了就提醒补全
         waiting = [p for p in target_tests(ws, tname) if "等接口" in read(p)]
         if waiting and ws.api_files(tname):

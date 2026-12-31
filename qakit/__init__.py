@@ -19,6 +19,7 @@ from .access import *  # noqa: F401,F403
 from .autotest import *  # noqa: F401,F403
 from .metrics import *  # noqa: F401,F403
 from .regress import *  # noqa: F401,F403
+from .compare import *  # noqa: F401,F403
 from .status import *  # noqa: F401,F403
 from .start import *  # noqa: F401,F403
 from .selftest import *  # noqa: F401,F403

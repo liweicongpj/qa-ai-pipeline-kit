@@ -65,7 +65,9 @@
 - 定稿（accept）后，把这个需求定下的新规则、新耦合并进知识库：`{{qa}} prompt wiki-merge 需求编号`，用户看过后 `wiki commit --merged 需求编号`。不并进来，以后的需求读知识库时还是旧规则
 - 需求原文改了（status 会提醒）：`{{qa}} req refresh 需求编号` → `{{qa}} prompt clarify 需求编号`（重新澄清，答过的保留）→ 用户答完 → `{{qa}} prompt req-change 需求编号`：既要改本需求的测试点，也要找出可能被改坏的原有功能（回归清单）
 - 配置出来或改了（status 会提醒）：`{{qa}} prompt cfg-check 需求编号`，用户确认后 `{{qa}} req cfg-checked 需求编号`
-- 版本回归：`{{qa}} regress new 版本 …` → `regress run` → 手工填完 → `regress check`
+- 版本回归：`{{qa}} regress new 版本 …` → `regress run` → 手工填完 → `regress check`（和上一轮逐条比）
+- 要看界面才知道的：`{{qa}} prompt client R001` 写客户端用例 → `{{qa}} client run C01 --repeat 3`。没走完的不算通过；没过的把截图给用户看，确认了再登记
+- 上版好、这版坏的：`{{qa}} compare record 旧版 --start`、`compare record 新版 --start` → `compare diff 旧版 新版` → `{{qa}} prompt compare`。找不到谁说要改的写“没人提过”，不要因为新版就是这样判成要改的；用户确认后才登记缺陷。只有一套测试服的，提醒用户发新版之前先录旧版
 
 ## 测试点
 
