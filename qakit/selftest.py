@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from .common import CONFIG, EXAMPLE, KIT, LEAK_PATTERNS, MAX_FILE, TEXT_EXT, out, read, read_table, run, set_field, today, write
+from .common import CONFIG, EXAMPLE, KIT, LEAK_PATTERNS, MAX_FILE, TEXT_EXT, QaError, out, read, read_table, run, set_field, today, write
 from .workspace import Ws, cmd_remote, find_ws, git_commit, wiki_pending
 from .ingest import cmd_ingest
 from .corpus import cmd_corpus, cmd_embed, cmd_index, corpus_changes, index_path, index_pending, open_index, retrieved_context
@@ -21,6 +21,7 @@ from .prompts import cmd_prompt, last_run, triage_target, untriaged_runs
 from .gen import bench_runs, cmd_bench
 from .steps import cmd_gen, drop_bad_new_rows, shared_keys
 from . import clarify
+from .ticket import cmd_ticket
 from .access import cmd_access, cmd_exec, cmd_impact
 from .autotest import cmd_autotest
 from .metrics import cmd_metrics
@@ -831,6 +832,56 @@ def cmd_selftest(args) -> int:
         assert "source" in [s["id"] for s in onboarding(Ws(root))]
         return cmd_impact(ns(range=None)) == 0 and "完整代码权限" in read(root / "AGENTS.md")
     step("完整代码权限：登记代码位置 → 按 git 改动出回归范围任务", source_flow)
+
+    def ticket_flow():
+        code = tmp / "代码"
+        tk = lambda **kw: ns(**{"title": None, "id": None, "url": None, "src": None, "rev": None, "diff": None, "module": None, **kw})
+        write(code / "shop.py", "PRICE = 450\nLIMIT = 3\n")
+        write(code / "package-lock.json", "{}\n")
+        run(["git", "add", "-A"], cwd=code)
+        run(["git", "commit", "-q", "-m", "BUG-12 限购 3 次"], cwd=code)
+        src = tmp / "单子.md"
+        write(src, "# BUG-12 商店没有限购\n\n- 每天最多买 3 次\n")
+        r, txt = quiet(lambda: cmd_ticket(tk(action="new", title="商店限购", id="BUG-12", src=str(src), module="渔具店")))
+        d = Ws(root).req_dirs()[-1]
+        rid = d.name.split("-")[0]
+        assert r == 0 and "BUG-12 限购 3 次" in txt and "C01 shop.py" in txt and "C02" not in txt, txt  # 依赖锁定文件不用逐个对照
+        assert "+LIMIT = 3" in read(d / "改动" / "C01.diff") and "reqs/*/改动/" in read(root / ".gitignore")
+        head = "| 编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证 |\n|---|---|---|---|---|---|\n"
+        tail = "\n## 需求条目对照\n\n| 条目 | 测试点 | 不测的原因 |\n|---|---|---|\n| N01 | TP-01 |  |\n"
+        cfg = json.loads(read(root / CONFIG))
+        cfg["models"]["按单"] = {"provider": "mock", "seed": "单", "tool_calls": {"testpoints": [{"name": "read_file", "args": {"path": f"reqs/{d.name}/改动/C01.diff"}}]},
+                               "replies": {"testpoints": [head + "| TP-01 | 第 4 次买被拒 | 高 | 边界 | wiki/risks/风险清单.md | 接口 |\n" + tail,
+                                                          head + "| TP-01 | 第 4 次买被拒 {{tool:0}} | 高 | 边界 | C01 shop.py LIMIT、N01 | 接口 |\n" + tail + "| C01 | TP-01 |  |\n"]}}
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        r, txt = quiet(lambda: cmd_gen(ns(what="testpoints", req=rid, model="按单", force=False, no_clarify=False, review=True)))
+        assert r == 0 and "依据" in txt and "C01（shop.py" in txt and txt.count("检查发现") == 1, txt  # 漏了改动的文件、依据指不回改动：发回去改
+        assert "只能读" not in read(d / "测试点.md") and "不给看" not in read(d / "测试点.md"), read(d / "测试点.md")
+        prompt = read(sorted((root / ".qa" / "gen").glob(f"*-testpoints-{rid}"))[-1] / "提示词.md")
+        assert "只测这次改动" in prompt and "+LIMIT = 3" in prompt and "- C01［代码改动］shop.py" in prompt
+        _, txt = quiet(lambda: cmd_prompt(ns(name="testpoints", req=rid, force=True, target=None)))
+        assert "只测这次改动" in txt and "+LIMIT = 3" not in txt and "C01.diff" in txt  # AI 工具自己读文件
+        # 又有新提交：重新取，以前的测试点对不上了要重出
+        assert "和上次取的一样" in quiet(lambda: cmd_ticket(tk(action="refresh", title=rid)))[1]
+        write(code / "limit.py", "x = 1\n")
+        run(["git", "add", "-A"], cwd=code)
+        run(["git", "commit", "-q", "-m", "补修 BUG-12"], cwd=code)
+        _, txt = quiet(lambda: cmd_ticket(tk(action="refresh", title=rid)))
+        assert "limit.py" in txt and "对不上了" in txt, txt
+        r, txt = quiet(lambda: cmd_review(ns(req=rid, force=True)))
+        assert r == 1 and "重新出测试点" in txt, txt
+        # 没有代码权限：用补丁文件
+        patch = tmp / "改动.patch"
+        write(patch, run(["git", "show", "HEAD"], cwd=code).stdout)
+        assert cmd_access(ns(level="blackbox", source=None)) == 0
+        try:
+            quiet(lambda: cmd_ticket(tk(action="new", id="BUG-12")))
+            raise AssertionError("没有代码权限也去翻版本库了")
+        except QaError as e:
+            assert "--diff" in str(e), e
+        r, txt = quiet(lambda: cmd_ticket(tk(action="new", title="补丁单", diff=str(patch))))
+        return r == 0 and "C01 limit.py" in txt and "没法核对" in txt
+    step("按单测试：单号搜到提交 → 改动的文件逐个要有测试点、依据要指回改动 → 又有新提交要重出；没有代码权限的用补丁文件", ticket_flow)
     shutil.rmtree(tmp, ignore_errors=True)
     out("")
     out("框架自检：" + ("全部通过。" if not fails else f"没通过：{'；'.join(fails)}"))

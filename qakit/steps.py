@@ -308,7 +308,8 @@ def tool_runner(ws: Ws, limit: int, hide: str | None = None, page_limit: int = P
             inside = p == root or root in p.parents
             if not inside or rel.startswith((".qa/", ".git/")) or ".." in Path(rel).parts:
                 return "只能读工作区里的文件（不含 .qa/、.git/）。"
-            if hide and hide in Path(rel).parts and p.name != "需求.md":
+            changes = p.name == coverage.CHANGE_FILE or p.parent.name == coverage.CHANGE_DIR  # 按单测试的代码改动：就是要给它看的
+            if hide and hide in Path(rel).parts and p.name != "需求.md" and not changes:
                 return hidden
             if not p.exists():
                 return f"没有这个文件：{rel}"
@@ -319,7 +320,7 @@ def tool_runner(ws: Ws, limit: int, hide: str | None = None, page_limit: int = P
                 return (f"{rel} 现在的全文已经原样放在提示词里了（找“{rel}”那一段，一字不差），不再重复给，直接用那份。" +
                         ("要加行、改行用“改表”块，只输出要加和要改的行，不用整份重写。" if rel in SHARED_TABLES else ""))
             # 知识页、用例代码整份给：改已有的用例文件要输出整个文件，只读到前一截就会把后面截掉（运行记录除外，很长）
-            if rel.startswith("wiki/") or (rel.startswith("autotest/") and not rel.startswith("autotest/runs/")):
+            if rel.startswith("wiki/") or changes or (rel.startswith("autotest/") and not rel.startswith("autotest/runs/")):
                 return clip(text or "（空文件）", max(limit, page_limit))
         else:
             return f"没有这个工具：{name}"
@@ -1349,7 +1350,7 @@ def normalize_point_ids(body: str) -> tuple[str, int]:
                 cells[i + 1] = f" {mapping[cells[i + 1].strip()]} "
                 rest = "|".join(cells[i + 2:])
                 line = "|".join(cells[:i + 2]) + "|" + (pat.sub(lambda m: mapping[m.group(1)], rest) if lettered else rest)
-            elif line.strip().startswith("|") and len(cells) > 3 and re.match(r"\s*\**[NQ]\d+", cells[1]):  # 需求条目对照表的“测试点”格
+            elif line.strip().startswith("|") and len(cells) > 3 and re.match(r"\s*\**[NQC]\d+", cells[1]):  # 需求条目对照表的“测试点”格
                 cells[2] = pat.sub(lambda m: mapping[m.group(1)], cells[2])
                 line = "|".join(cells)
             elif lettered and not line.strip().startswith("|"):

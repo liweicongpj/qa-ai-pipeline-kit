@@ -13,7 +13,7 @@ from .corpus import corpus_changes, index_pending
 from .wiki import coupling_text, module_catalog, normalize_modules
 from .reqs import defect_info, parse_review, pending_change
 from .corpus import req_excluded
-from . import clarify, coverage
+from . import clarify, coverage, ticket
 
 from typing import TYPE_CHECKING
 
@@ -164,6 +164,7 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
         if name == "testpoints":
             v["clarified"] = clarify.conclusions(ws, v["req"])
             v["items"] = coverage.items_block(coverage.req_items(ws, v["req"])) if coverage.enabled(ws) else ""
+            v["changes"] = ticket.prompt_block(ws, v["req"], inline=False)
             if getattr(args, "no_clarify", False):
                 ws.req_meta(v["req"])["no_clarify"] = True
             else:
@@ -310,7 +311,7 @@ def cmd_prompt(args) -> int:
     out("-" * 60)
     tpl = ws.prompt_text(f"{args.name}.md")
     if "items" in v:
-        tpl = coverage.with_items(tpl)
+        tpl = coverage.with_items(tpl, *(k for k in ("changes", "items") if k in v))
     if args.name == "testpoints":  # 记下条目是照哪一版原文编的号：出完测试点原文又改了，编号就对不上
         ws.req_meta(v["req"])["items_sha"] = coverage.req_sha(ws, v["req"])
         ws.save()

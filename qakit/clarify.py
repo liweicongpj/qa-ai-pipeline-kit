@@ -179,6 +179,8 @@ def gate(ws: Ws, rid: str, qa: str) -> str | None:
         return None
     st = state(ws, rid)
     rel = ws.rel(path_of(ws, rid))
+    if st["state"] == "none" and ws.req_meta(rid).get("ticket"):  # 按单测试是小改动，默认不做澄清；做过的照样要答完
+        return None
     if st["state"] == "none":
         return (f"需求 {rid} 还没做澄清：先让 AI 列出需求里没说清、和现行规则冲突的地方 → {qa} gen clarify {rid}"
                 f"（或 {qa} prompt clarify {rid}），人在 {rel} 的“结论”列答完阻塞问题再出测试点。"

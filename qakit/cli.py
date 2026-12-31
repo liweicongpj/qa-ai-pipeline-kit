@@ -12,6 +12,7 @@ from .reqs import cmd_accept, cmd_defect, cmd_req, cmd_review
 from .prompts import PROMPTS, cmd_prompt
 from .gen import cmd_bench, cmd_models, cmd_usage
 from .steps import STEPS, cmd_gen
+from .ticket import cmd_ticket
 from .access import cmd_access, cmd_exec, cmd_impact
 from .autotest import cmd_autotest
 from .metrics import cmd_metrics, cmd_modules
@@ -43,7 +44,16 @@ def main(argv=None) -> int:
     p.add_argument("--round", help="第几轮或版本号，用于文件名（默认今天日期）")
     p.add_argument("--force", action="store_true")
     p = sp.add_parser("impact", help="完整代码权限：按代码改动推荐回归范围（打印给 AI 的任务说明）")
-    p.add_argument("--range", help="git 改动范围，默认 HEAD~1..HEAD")
+    p.add_argument("--range", help="改动范围：Git 写 v1.2..v1.3（默认 HEAD~1..HEAD），SVN 写 1200:1250")
+    p = sp.add_parser("ticket", help="按单测试：new 用一张单子和它的代码改动建一个小需求 / refresh 又有新提交时重新取 / show 看改动和覆盖情况")
+    p.add_argument("action", choices=["new", "refresh", "show"])
+    p.add_argument("title", nargs="?", help="new：标题（不写就用提交说明的第一行）；其他：编号，如 R002")
+    p.add_argument("--id", help="单号，如 BUG-123：不写 --rev 时按它在提交说明里搜")
+    p.add_argument("--url", help="单子地址，原样记下来（框架不去打开）")
+    p.add_argument("--from", dest="src", help="单子内容文件（导出的网页、Excel、Word，或把单子文字复制成 .md）")
+    p.add_argument("--rev", help="修订，逗号分隔：Git 提交号或 v1.2..v1.3；SVN 写 r120，或 120:125（120 以后到 125）")
+    p.add_argument("--diff", help="没有代码权限时用：开发或 TortoiseSVN 导出的补丁文件")
+    p.add_argument("--module", help="属于哪些功能模块，逗号分隔（不写就由框架推荐）")
     p = sp.add_parser("use", help="切换当前工作区")
     p.add_argument("dir")
     p = sp.add_parser("status", help="上手进度和待办")
@@ -206,7 +216,7 @@ def main(argv=None) -> int:
     if args.cmd == "defect" and args.action == "done":
         args.ids = ([args.title] if args.title else []) + args.ids
     handler = {"doctor": cmd_doctor, "setup": cmd_setup, "init": cmd_init, "use": cmd_use, "status": cmd_status,
-               "next": cmd_next, "ingest": cmd_ingest, "wiki": cmd_wiki, "req": cmd_req, "prompt": cmd_prompt,
+               "next": cmd_next, "ingest": cmd_ingest, "wiki": cmd_wiki, "req": cmd_req, "ticket": cmd_ticket, "prompt": cmd_prompt,
                "gen": cmd_gen, "bench": cmd_bench, "models": cmd_models, "usage": cmd_usage, "review": cmd_review,
                "accept": cmd_accept, "defect": cmd_defect, "target": cmd_target, "autotest": cmd_autotest,
                "metrics": cmd_metrics, "modules": cmd_modules, "coupling": cmd_coupling, "combos": cmd_combos,

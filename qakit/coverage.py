@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .workspace import Ws
 
 TITLE = "需求条目对照"
+CHANGE_FILE, CHANGE_DIR = "改动.md", "改动"  # 按单测试（ticket）取出的代码改动：清单、每个文件的具体改动
 HEAD = "| 条目 | 测试点 | 不测的原因 |"
 REVIEW_HEAD = "| 条目 | 位置 | 需求原文 | 测试点 | 不测的原因 |"
 UNREAD = re.compile(r"【图?没读到：[^】]*】|!\[[^\]]*\]\([^)]*\)|!\[\[[^\]]*\]\]|<img\b[^>]*>", re.I)
@@ -203,7 +204,25 @@ def req_items(ws: Ws, rid: str) -> list[dict]:
         if clarify.answered(c):
             ans = clarify._pick_option(c["options"], c["answer"]) or c["answer"].strip()
             items.append({"no": c["no"], "line": 0, "where": "需求澄清", "kind": "澄清", "text": f"{c['q']} → 结论：{ans}"})
-    return items
+    return items + ticket_items(ws.req_dir(rid))
+
+
+def ticket_items(d: Path) -> list[dict]:
+    """按单测试：改动.md 里每个改动的文件是一条（C01……）。普通需求没有这个文件。"""
+    p = d / CHANGE_FILE
+    table = next((t for t in md_tables(read(p)) if t[0][:2] == ["条目", "文件"]), None) if p.exists() else None
+    return [{"no": r[0], "line": 0, "where": "代码改动", "kind": "改动",
+             "text": f"{r[1]}（{r[2]}，{r[3]}{'：' + r[4] if r[4] else ''}）"} for r in (table or [])[1:]]
+
+
+def basis_problems(rows: list[dict], items: list[dict]) -> list[str]:
+    """按单测试的测试点，依据里都要有条目编号（C01、N03）：指不回这次改动的，多半是泛泛补的。"""
+    if not any(x["kind"] == "改动" for x in items):
+        return []
+    known = {_canon(x["no"]) for x in items}
+    bad = [r["no"] for r in rows if not known & {_canon(x) for x in re.findall(r"(?<![A-Za-z0-9])[CNQ]\d+(?!\d)", r.get("basis") or "")}]
+    return [f"这些测试点的“依据”没写是哪个条目（C01、N03 这种编号）：{'、'.join(bad[:20])}。这是一张改动单，每条都要能指回这次的改动或单子原文；"
+            "指不回去的删掉，或者放进“需要和策划确认的问题”"] if bad else []
 
 
 def change_items(ws: Ws, rid: str, cdir: Path) -> list[dict]:
@@ -216,8 +235,13 @@ def change_items(ws: Ws, rid: str, cdir: Path) -> list[dict]:
 
 
 def req_sha(ws: Ws, rid: str) -> str:
-    p = ws.req_dir(rid) / "需求.md"
-    return hashlib.sha256(_norm(read(p)).encode("utf-8")).hexdigest() if p.exists() else ""
+    d = ws.req_dir(rid)
+    if not (d / "需求.md").exists():
+        return ""
+    text = read(d / "需求.md")
+    if (d / CHANGE_FILE).exists():  # 按单测试：又有新提交，文件清单和编号就变了。“提醒”一节不算（只是工作副本新旧）
+        text += read(d / CHANGE_FILE).split("\n## 提醒\n")[0]
+    return hashlib.sha256(_norm(text).encode("utf-8")).hexdigest()
 
 
 def unread(items: list[dict]) -> list[dict]:
@@ -321,8 +345,8 @@ def items_block(items: list[dict], change: bool = False) -> str:
     need = [x for x in items if x["kind"] != "图片"]
     if not items:
         return ""
-    lines = [f"## 需求条目（脚本从{'这次改动' if change else '需求原文和澄清结论'}里拆出来的，一条都不能漏）", ""]
-    lines += [f"- {x['no']}［{x['where'] or '正文'}］{x['text'][:80]}{'…' if len(x['text']) > 80 else ''}" for x in need]
+    lines = [f"## 需求条目（脚本从{'这次改动' if change else '单子原文、澄清结论和代码改动' if any(x['kind'] == '改动' for x in items) else '需求原文和澄清结论'}里拆出来的，一条都不能漏）", ""]
+    lines += [f"- {x['no']}［{x['where'] or '正文'}］{x['text'][:n]}{'…' if len(x['text']) > n else ''}" for x in need for n in [200 if x["kind"] == "改动" else 80]]
     pics = unread(items)
     if pics:
         lines += ["", f"原文件里有没读到内容的图（{'、'.join(x['no'] for x in pics)}，正文里标着“【图没读到：…】”）：不用写进对照表，由人处理。"
@@ -338,9 +362,12 @@ def items_block(items: list[dict], change: bool = False) -> str:
     return "\n".join(lines)
 
 
-def with_items(template: str) -> str:
-    """工作区自己改过的任务说明里没有 {{items}} 的，补在末尾：不然模型不知道有哪些条目。"""
-    return template if "{{items}}" in template else template.rstrip() + "\n\n{{items}}\n"
+def with_items(template: str, *keys: str) -> str:
+    """工作区自己改过的任务说明里没有 {{items}}（按单测试还有 {{changes}}）的，补在末尾：不然模型不知道有哪些条目。"""
+    for key in keys or ("items",):
+        if "{{" + key + "}}" not in template:
+            template = template.rstrip() + "\n\n{{" + key + "}}\n"
+    return template
 
 
 # ───────────────────────── 审核表和定稿 ─────────────────────────
@@ -373,7 +400,7 @@ def review_gaps(text: str, verdicts: list[dict], added: list[str], change: bool 
     nos = [r["no"] for r in verdicts]
     kept = {r["no"] for r in verdicts if r["verdict"] in ("采纳", "改后采纳") or r["reason"] == "重复"}
     void = {_canon(x) for x in voided or ()}
-    extra = {c for a in added for w in re.findall(r"(?<![A-Za-z0-9])[NQD]\d+(?!\d)", a) if (c := _canon(w))}
+    extra = {c for a in added for w in re.findall(r"(?<![A-Za-z0-9])[NQDC]\d+(?!\d)", a) if (c := _canon(w))}
     gaps = []
     for r in rows:
         pts, other = refs(r["points"], nos)

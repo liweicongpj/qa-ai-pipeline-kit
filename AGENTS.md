@@ -61,7 +61,8 @@
 | 看索引里某份资料的全文（Word、PDF 也行） | `python qa.py index show 文件名` |
 | 向量模型（本地 Ollama） | `python qa.py embed set ollama --model bge-m3`、`embed test` |
 | 手工执行记录 | `python qa.py exec R001 --round v1.0` |
-| 按代码改动推荐回归范围（完整代码权限） | `python qa.py impact --range v1.2..v1.3` |
+| 按代码改动推荐回归范围（完整代码权限） | `python qa.py impact --range v1.2..v1.3`（SVN：`--range 1200:1250`） |
+| 按单测试：一张单子 + 它的代码改动（Git / SVN / 补丁文件） | `python qa.py ticket new "标题" --id BUG-123 --from 单子.md`（或 `--rev 修订`、`--diff 补丁`）→ 核对单号和修订 → `gen testpoints R00X` → `review` → `accept`；又有新提交 `ticket refresh R00X`，看覆盖 `ticket show R00X` |
 | 交给 AI 的任务说明 | `python qa.py prompt <wiki-build [--module 模块] / wiki-update / clarify R001 / testpoints R001 / wiki-merge R001 / req-change R001 / cfg-check R001 / tests-plan / tests-write / tests-fix / triage / feedback>` |
 | 模块清单（统一模块名、整理进度） | `python qa.py modules`；需求涉及哪些模块：`python qa.py req modules R001 [--set 模块1,模块2]` |
 | 知识库检查 / 提交 / 待确认清单 | `python qa.py wiki check` / `python qa.py wiki commit -m "说明"` / `python qa.py wiki todo` |

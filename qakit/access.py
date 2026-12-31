@@ -128,9 +128,26 @@ def cmd_impact(args) -> int:
     if not srcs:
         out("还没登记代码位置：qa.py access source --source <代码文件夹>")
         return 1
+    from . import ticket  # noqa: E402  上层模块，在函数里导入免得循环
+    svn = [r for r in ticket.repos(ws) if r["kind"] == "svn"]
+    if svn and not args.range:
+        out(f"SVN 要写修订范围：{qa_cmd()} impact --range 1200:1250（1200 以后到 1250）")
+        return 1
     rng = args.range or "HEAD~1..HEAD"
+    ticket.rev_list(rng)  # 检查写法
     parts = []
+    for r in svn:
+        if not ticket.svn_span(rng):
+            out(f"{r['top']} 是 SVN 的，范围要写成 1200:1250")
+            return 1
+        got = ticket.svn_take(r, rng)
+        for w in got["warn"]:
+            out(f"⚠️ {w}")
+        parts.append(f"### {r['top']}（SVN {rng}）\n\n改动的文件：\n" + "\n".join(f"- {f['path']}（{f['status']}，+{f['add']} −{f['del']}）" for f in got["files"][:300]) +
+                     "\n\n提交说明：\n" + "\n".join(f"- {x['rev']} {(x['msg'].splitlines() or [''])[0][:120]}" for x in got["revs"][:100]))
     for s in srcs:
+        if any(s.resolve() == r["top"] for r in svn):
+            continue
         r = run(["git", "-c", "core.quotepath=false", "diff", "--stat", rng], cwd=s)
         names = run(["git", "-c", "core.quotepath=false", "diff", "--name-only", rng], cwd=s)
         if r.returncode != 0:

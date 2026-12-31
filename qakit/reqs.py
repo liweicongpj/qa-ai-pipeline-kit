@@ -363,7 +363,8 @@ def cmd_req(args) -> int:
         out("还没有需求。python qa.py req new \"标题\" --from 需求文件 --module 模块")
     for r in rows:
         mods = ws.req_meta(r["id"]).get("modules") or []
-        tag = f"【{r['excluded']}】" if r["excluded"] else ""
+        tk = ws.req_meta(r["id"]).get("ticket")
+        tag = (f"【{r['excluded']}】" if r["excluded"] else "") + (f"【单子 {tk.get('id') or ''}".rstrip() + "】" if tk else "")
         out(f"  {r['id']}  {tag}{r['name']}" + (f"〔{'、'.join(mods)}〕" if mods else "") + f"：{r['stage']}")
     return 0
 
@@ -459,10 +460,9 @@ def coverage_state(ws: Ws, rid: str, src: Path) -> tuple[list[dict], list[str]]:
 
 
 def coverage_problems(ws: Ws, rid: str, src: Path) -> list[str]:
-    if not coverage.enabled(ws):
-        return []
     items, nos = coverage_state(ws, rid, src)
-    return coverage.problems(read(src), items, nos)
+    probs = coverage.basis_problems(parse_points(src), items)
+    return (coverage.problems(read(src), items, nos) if coverage.enabled(ws) else []) + probs
 
 
 def make_review(ws: Ws, src: Path, dst: Path, title: str, blind: bool = False) -> int:
@@ -612,6 +612,8 @@ def req_rows(ws: Ws) -> list[dict]:
             stage = f"在做模型对比：{qa_cmd()} bench report {rid}"
         else:
             st = clarify.state(ws, rid) if clarify.enabled(ws) else {"state": "done"}
+            if st["state"] == "none" and ws.req_meta(rid).get("ticket"):
+                st = {"state": "done"}
             stage = {"none": f"待澄清（先列待确认问题）：{qa_cmd()} gen clarify {rid}（或 prompt clarify {rid}）",
                      "stale": f"需求原文改过了，要重新澄清：{qa_cmd()} gen clarify {rid}",
                      "open": f"待人回答：{len(st.get('open_block') or [])} 个阻塞问题没答（{d.name}/{clarify.FILE} 的“结论”列）",

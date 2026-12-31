@@ -279,6 +279,10 @@ def suggest_modules(ws: Ws, text: str, top: int = 6) -> list[tuple[str, float, l
     title = next((x for x in text.splitlines() if x.strip()), "")
     for m in cat:
         hit = [n for n in [m["name"]] + m["aliases"] if len(n) >= 2 and n in text]
+        part = [] if hit else [n for n in re.split(r"[与和及、/]", m["name"]) if 3 <= len(n) < len(m["name"]) and n in text]
+        if part:  # “签到与营业款”这种合起来的名字，需求里只会写“营业款”；两个字的（金币、结算）太常见，不算
+            add(m["name"], 3 + min(1.0, 0.25 * (sum(text.count(n) for n in part) - 1)), f"需求里写到“{part[0]}”")
+            continue
         if hit:
             # 两个字的别名（“开场”“老周”）常常只是别的词的一部分，分量小一些；写到的次数越多、标题里写到的，越像是这次要改的模块
             strong = [n for n in hit if n == m["name"] or len(n) >= 3]
@@ -345,7 +349,8 @@ def suggest_modules(ws: Ws, text: str, top: int = 6) -> list[tuple[str, float, l
 def print_module_suggestions(ws: Ws, rid: str) -> None:
     meta = ws.req_meta(rid)
     d = ws.req_dir(rid)
-    sug = suggest_modules(ws, read(d / "需求.md"))
+    changes = d / "改动.md"  # 按单测试：改动的文件名、函数名也是线索
+    sug = suggest_modules(ws, read(d / "需求.md") + ("\n" + read(changes) if changes.exists() else ""))
     hints = meta.get("module_hints") or []
     if hints:  # 写的是大模块：只在它下面的模块里挑
         kids = {k for _, ks in hints for k in ks}

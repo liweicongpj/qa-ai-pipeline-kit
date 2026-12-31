@@ -95,13 +95,14 @@ def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0,
     limit：这个模型提示词最多多少字（模型清单的 max_input_chars）。超过时按优先级舍：
     检索结果整段舍、不相关的知识页整页舍（列目录）；需求原文、必放的知识页、耦合表、输出要求不动——
     这些本身就装不下时停下来报错（换上下文更大的模型，或把需求拆小、少标几个模块），不悄悄截断。"""
-    from . import clarify, coverage  # noqa: E402
+    from . import clarify, coverage, ticket  # noqa: E402
     from .corpus import table_names, tables_in_text  # noqa: E402
     meta = ws.req_meta(ws.req_dir(rid).name.split("-")[0])
     rid = ws.req_dir(rid).name.split("-")[0]
     req_text = read(ws.req_dir(rid) / "需求.md")
+    query = req_text + "\n" + ticket.query_text(ws, rid)  # 按单测试：改动的文件名、函数名也用来推荐模块和检索
     if not meta.get("modules"):  # 直接调模型时没人回答“涉及哪些模块”：用框架推荐的，并告诉用户
-        sug = [s[0] for s in suggest_modules(ws, req_text)[:3]]
+        sug = [s[0] for s in suggest_modules(ws, query)[:3]]
         if sug:
             meta["modules"] = sug
             out(f"需求没标模块，按框架推荐用：{'、'.join(sug)}（不对就 {qa_cmd()} req modules {rid} --set … 再重新生成）")
@@ -112,7 +113,7 @@ def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0,
     if missing:
         out(f"⚠️ 知识库里还没有这些模块的页：{'、'.join(missing)}，这部分只能靠检索，结果会差一些。整理：{qa_cmd()} gen wiki-build --module {','.join(missing)}")
     rows = coupled_for(ws, mods)
-    parts = wiki_parts(ws, req_text, mods)
+    parts = wiki_parts(ws, query, mods)
     page_text = "\n".join(text for rel, text, must in parts if must and rel.startswith("modules/"))
     first = tables_in_text(table_names(ws), req_text + "\n" + page_text)  # 需求、需求模块的知识页里写到的表先放
     extra = " ".join(dict.fromkeys([o for r in rows for o in r["others"]] + [r["value"] for r in rows]))
@@ -122,7 +123,8 @@ def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0,
     tpl = ws.prompt_text(f"api/{step}.md")
     if step == "testpoints":
         v["items"] = coverage.items_block(coverage.req_items(ws, rid)) if coverage.enabled(ws) else ""
-        tpl = coverage.with_items(tpl)
+        v["changes"] = ticket.prompt_block(ws, rid, inline=True, limit=limit)
+        tpl = coverage.with_items(tpl, "changes", "items")
     system = render(ws.prompt_text("api/system.md"), v).strip()
     wiki_budget, ret_budget = int(ws.cfg.get("context_chars") or 80000), 40000
     if limit:
@@ -133,7 +135,7 @@ def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0,
                           f"核心资料不能裁：换上下文更大的模型，或者把需求拆小、少标几个模块（req modules {rid} --set …）。")
         room = limit - fixed - must
         ret_budget = max(0, min(ret_budget, room // 2))
-    retrieved = retrieved_context(ws, req_text, budget=ret_budget, exclude=d, modules="、".join(mods), extra=extra,
+    retrieved = retrieved_context(ws, query, budget=ret_budget, exclude=d, modules="、".join(mods), extra=extra,
                                   tables_first=first, rows=not tools_ok) if ret_budget else "（这个模型装不下检索结果：需要时用工具查）"
     if limit:
         wiki_budget = max(0, limit - fixed - len(retrieved))
