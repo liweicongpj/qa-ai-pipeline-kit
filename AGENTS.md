@@ -67,6 +67,7 @@
 | 知识库检查 / 提交 / 待确认清单 | `python qa.py wiki check` / `python qa.py wiki commit -m "说明"` / `python qa.py wiki todo` |
 | 项目仓库（自动上传） | `python qa.py remote set <私有仓库地址>`；第一次登录 `python qa.py sync`（在用户自己的终端里运行） |
 | 新需求 | `python qa.py req new "标题" --from 需求文件 --module 模块` |
+| 需求拆成了哪些条目、每条测到没有 | `python qa.py req items R001`（没着落的条目不能定稿：补测试点，或在审核表里写不测的原因） |
 | 审核表 / 定稿 | `python qa.py review R001` / `python qa.py accept R001` |
 | 定稿后新规则并进知识库 | `python qa.py prompt wiki-merge R001` → 人审 → `wiki commit --merged R001`；没有新规则 `python qa.py req merged R001` |
 | 需求原文改了 | `python qa.py req refresh R001 [--from 新文件]` → `prompt req-change R001` → `review` → `accept` |

@@ -21,12 +21,15 @@ import io
 import json
 import math
 import os
+import posixpath
 import re
 import sqlite3
 import struct
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from heapq import nlargest
@@ -105,7 +108,59 @@ def read_text_file(p: Path) -> str:
     return raw.decode("utf-8", "replace")
 
 
-def docx_to_md(p: Path) -> str:
+# ───────────────────────── 需求文件里没读到的东西 ─────────────────────────
+# 转成文字时图片、流程图会丢。导入需求时（marks=True）在原来的位置留一个“【图没读到：…】”，人才知道漏了什么；
+# 文本框、修订、批注里的文字也找回来。建索引不用这些（marks=False），输出和以前一样。
+
+def _local(el) -> str:
+    return el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+
+
+def _docx_pictures(el) -> int:
+    """这一段里有几个图（图片、形状画的流程图、嵌入对象）。同一个图的兼容副本（Fallback）、图里套的图不重复数。"""
+    n = 0
+    for x in el.iter():
+        if _local(x) not in ("drawing", "pict", "object"):
+            continue
+        up = x.getparent()
+        while up is not None and _local(up) not in ("Fallback", "drawing", "pict", "object", "body"):
+            up = up.getparent()
+        n += up is None or _local(up) == "body"
+    return n
+
+
+def _docx_lost_text(body, got: str) -> list[str]:
+    """正文里有、转换结果里没有的文字：文本框和流程图里的、修订插入的、内容控件里的、表格里套的表格。目录不算。"""
+    norm = lambda s: re.sub(r"[\s|]+", "", s)
+    have, lost = norm(got), []
+    for para in body.iter():
+        if _local(para) != "p":
+            continue
+        skip, up = False, para.getparent()
+        while up is not None and not skip:
+            if _local(up) == "Fallback":
+                skip = True
+            elif _local(up) == "sdt":
+                skip = any(_local(x) == "docPartGallery" and "Table of Contents" in "".join(x.attrib.values()) for x in up.iter())
+            up = up.getparent()
+        if skip or any(_local(x) == "pStyle" and "".join(x.attrib.values()).upper().startswith("TOC") for x in para.iter()):
+            continue
+        txt = ""
+        for t in para.iter():
+            if _local(t) != "t" or not t.text:
+                continue
+            up = t.getparent()
+            while _local(up) != "p":  # 段落里的文本框有自己的段落，轮到它时再算
+                up = up.getparent()
+            if up is para:
+                txt += t.text
+        if norm(txt) and norm(txt) not in have:
+            lost.append(re.sub(r"\s+", " ", txt).strip())
+            have += norm(txt)
+    return lost
+
+
+def docx_to_md(p: Path, marks: bool = False) -> str:
     try:
         import docx  # python-docx
     except ImportError as e:
@@ -114,16 +169,29 @@ def docx_to_md(p: Path) -> str:
     from docx.text.paragraph import Paragraph
     d = docx.Document(str(p))
     lines = []
+    pics = 0
+
+    def mark(el, where: str = "") -> None:
+        nonlocal pics
+        n = _docx_pictures(el) if marks else 0
+        if n:
+            lines.append(f"【图没读到：原文件第 {pics + 1}{f'～{pics + n}' if n > 1 else ''} 个图{where}】")
+            pics += n
+
     for el in d.element.body.iterchildren():
-        tag = el.tag.split("}")[-1]
+        tag = _local(el)
+        if tag not in ("p", "tbl"):
+            mark(el)
         if tag == "p":
             para = Paragraph(el, d)
             t = para.text.strip()
             if not t:
+                mark(el)
                 continue
             style = (para.style.name if para.style is not None else "") or ""
             m = re.search(r"(?:Heading|标题)\s*(\d)", style)
             lines.append(("#" * int(m.group(1)) + " " + t) if m else t)
+            mark(el)
         elif tag == "tbl":
             first = True
             for row in Table(el, d).rows:
@@ -137,6 +205,10 @@ def docx_to_md(p: Path) -> str:
                     if first:  # 第一行当表头，补上分隔行，Markdown 才认成表格
                         lines.append("|" + "---|" * len(cells))
                         first = False
+            mark(el, "，在上面的表格里")
+    lost = _docx_lost_text(d.element.body, "\n".join(lines)) if marks else []
+    if lost:
+        lines += ["", "## 原文件里不在正文顺序里的文字（文本框、流程图、修订、嵌套表格里的）", ""] + [f"- {x}" for x in lost]
     return "\n".join(lines)
 
 
@@ -162,25 +234,81 @@ def sheet_rows(ws) -> list[list[str]]:
     return rows
 
 
-def xlsx_to_md(p: Path) -> str:
+def xlsx_extras(p: Path) -> dict[str, dict]:
+    """单元格以外的内容，按 Sheet：{名字: {"pics": [图在第几行], "notes": [形状里的文字、批注]}}。openpyxl 只读模式读不到，直接看压缩包。"""
+    res: dict[str, dict] = {}
+    try:
+        with zipfile.ZipFile(p) as z:
+            names = set(z.namelist())
+
+            def rels(part: str) -> dict[str, tuple[str, str]]:
+                d, f = posixpath.split(part)
+                rp = posixpath.join(d, "_rels", f + ".rels")
+                found = {}
+                for r in (ET.fromstring(z.read(rp)) if rp in names else ()):
+                    t = r.get("Target") or ""
+                    if r.get("TargetMode") != "External":
+                        found[r.get("Id")] = ((r.get("Type") or "").rsplit("/", 1)[-1],
+                                              t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(d, t)))
+                return found
+
+            book = rels("xl/workbook.xml")
+            for sh in ET.fromstring(z.read("xl/workbook.xml")).iter():
+                rid = next((v for k, v in sh.attrib.items() if k.endswith("}id")), None) if _local(sh) == "sheet" else None
+                if rid not in book:
+                    continue
+                e = res.setdefault(sh.get("name"), {"pics": [], "notes": []})
+                for kind, part in rels(book[rid][1]).values():
+                    if part not in names or kind not in ("drawing", "comments"):
+                        continue
+                    for x in ET.fromstring(z.read(part)).iter():
+                        text = lambda: re.sub(r"\s+", " ", "".join(t.text or "" for t in x.iter() if _local(t) == "t")).strip()
+                        if _local(x) == "comment" and text():
+                            e["notes"].append(f"（单元格 {x.get('ref')} 的批注）{text()}")
+                        elif _local(x) in ("twoCellAnchor", "oneCellAnchor", "absoluteAnchor"):
+                            row = next((int(r.text) + 1 for r in x.iter() if _local(r) == "row" and (r.text or "").isdigit()), 0)
+                            if any(_local(y) in ("pic", "graphicFrame") for y in x.iter()):
+                                e["pics"].append(row)
+                            if text():
+                                e["notes"].append(f"（图形里的文字，第 {row} 行附近）{text()}")
+    except (zipfile.BadZipFile, KeyError, ET.ParseError):
+        return res
+    return res
+
+
+def xlsx_to_md(p: Path, marks: bool = False) -> str:
     wb = open_workbook(p)
     out = []
+    extras = xlsx_extras(p) if marks else {}
     try:
         for ws in wb.worksheets:
-            rows = [r for r in sheet_rows(ws) if any(r)]
-            if not rows:
+            all_rows = sheet_rows(ws)
+            more = extras.get(ws.title) or {"pics": [], "notes": []}
+            if marks:  # WPS 嵌在单元格里的图：单元格里是 =DISPIMG("ID_…",1)
+                for n, r in enumerate(all_rows, 1):
+                    if any("DISPIMG(" in c for c in r):
+                        more["pics"].append(n)
+                        r[:] = ["" if "DISPIMG(" in c else c for c in r]
+            rows = [r for r in all_rows if any(r)]
+            if not rows and not more["pics"] and not more["notes"]:
                 continue
             out.append(f"# {ws.title}")
             out += ["| " + " | ".join(r) + " |" for r in rows]
+            if marks and len(all_rows) >= MAX_ROWS:
+                out.append(f"【没读到：“{ws.title}”太长，只读了前 {MAX_ROWS} 行】")
+            if more["pics"]:
+                at = "、".join(str(n) for n in sorted(set(more["pics"])) if n)
+                out.append(f"【图没读到：“{ws.title}”里有 {len(more['pics'])} 个图" + (f"，在第 {at} 行附近" if at else "") + "】")
+            out += [f"- {x}" for x in more["notes"]]
     finally:
         wb.close()
     return "\n".join(out)
 
 
 class _HtmlText(html.parser.HTMLParser):
-    def __init__(self):
+    def __init__(self, marks: bool = False):
         super().__init__()
-        self.parts, self._skip, self._prefix = [], 0, ""
+        self.parts, self._skip, self._prefix, self._marks = [], 0, "", marks
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
@@ -192,6 +320,12 @@ class _HtmlText(html.parser.HTMLParser):
             self.parts.append("\n")
         elif tag in ("td", "th"):
             self.parts.append(" | ")
+        elif tag in ("img", "svg", "canvas") and self._marks:
+            a = dict(attrs)
+            size = [int(m.group()) for k in ("width", "height") if (m := re.match(r"\d+", a.get(k) or ""))]
+            if not size or max(size) > 32:  # 小图标不算
+                alt = re.sub(r"[】\s]+", " ", a.get("alt") or a.get("title") or "").strip()
+                self.parts.append(f" 【图没读到：网页里的图{'“' + alt + '”' if alt else ''}】 ")
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
@@ -205,30 +339,49 @@ class _HtmlText(html.parser.HTMLParser):
             self._prefix = ""
 
 
-def html_to_md(p: Path) -> str:
-    h = _HtmlText()
+def html_to_md(p: Path, marks: bool = False) -> str:
+    h = _HtmlText(marks)
     h.feed(read_text_file(p))
     return re.sub(r"\n{3,}", "\n\n", "".join(h.parts))
 
 
-def pdf_to_text(p: Path) -> str:
+def pdf_to_text(p: Path, marks: bool = False) -> str:
     try:
         from pypdf import PdfReader
     except ImportError as e:
         raise IndexError_("读 PDF 要安装 pypdf：pip install pypdf") from e
-    return "\n".join((pg.extract_text() or "") for pg in PdfReader(str(p)).pages)
+    if not marks:
+        return "\n".join((pg.extract_text() or "") for pg in PdfReader(str(p)).pages)
+    out, seen = [], set()
+    for n, pg in enumerate(PdfReader(str(p)).pages, 1):
+        text = pg.extract_text() or ""
+        out.append(text)
+        try:
+            res = pg["/Resources"].get_object() if "/Resources" in pg else {}
+            objs = res["/XObject"].get_object() if "/XObject" in res else {}
+            new = [k for k in ((getattr(v, "idnum", None) or (n, name)) for name, v in objs.items()
+                               if v.get_object().get("/Subtype") == "/Image") if k not in seen]  # 每页都有的页眉图标只报一次
+        except Exception:  # noqa: BLE001  个别 PDF 结构不规范：图数不出来，不影响读文字
+            new = []
+        seen.update(new)
+        if len(text.strip()) < 5:
+            out.append(f"【没读到：第 {n} 页没有读出文字，可能是扫描件或整页是图】")
+        elif new:
+            out.append(f"【图没读到：第 {n} 页有 {len(new)} 个图】")
+    return "\n".join(out)
 
 
-def doc_text(p: Path) -> str:
+def doc_text(p: Path, marks: bool = False) -> str:
+    """文件转成文字。marks=True（导入需求用）：没读到的图在原位置留“【图没读到：…】”，文本框、批注里的文字也找回来。"""
     ext = p.suffix.lower()
     if ext == ".docx":
-        return docx_to_md(p)
+        return docx_to_md(p, marks)
     if ext in (".xlsx", ".xlsm"):
-        return xlsx_to_md(p)
+        return xlsx_to_md(p, marks)
     if ext in (".html", ".htm"):
-        return html_to_md(p)
+        return html_to_md(p, marks)
     if ext == ".pdf":
-        return pdf_to_text(p)
+        return pdf_to_text(p, marks)
     return read_text_file(p)
 
 

@@ -721,6 +721,65 @@ def cmd_selftest(args) -> int:
         return all(len(clarify.load(w, r)) == 2 and w.req_meta(r).get("clarify") for r in (a, b))
     step("几个需求同时跑（列待确认问题 --parallel 2）：各自写完、状态不互相覆盖", parallel_flow)
 
+    def coverage_flow():
+        src = tmp / "领奖.md"
+        write(src, "# 需求：领奖\n\n## 玩法\n- 每天领 3 次\n- 过 0 点重置\n- 领完按钮置灰\n\n![流程图](a.png)\n")
+        head = "| 编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证 |\n|---|---|---|---|---|---|\n"
+        pts = head + "| TP-01 | 第 4 次领被拒 | 高 | 边界 | 需求 | 接口 |\n| TP-02 | 跨 0 点能再领 | 高 | 边界 | 需求 | 接口 |\n"
+        table = "\n## 需求条目对照\n\n| 条目 | 测试点 | 不测的原因 |\n|---|---|---|\n| N01 | TP-01 |  |\n| N02 | TP-02 |  |\n"
+        cfg = json.loads(read(root / CONFIG))
+        cfg["models"]["漏条目"] = {"provider": "mock", "seed": "漏", "replies": {"testpoints": [
+            pts, pts + table, pts + "| TP-03 | 领完按钮置灰 | 低 | 正常 | 需求 | 界面 |\n" + table + "| N03 | TP-03 |  |\n"]}}
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        _, txt = quiet(lambda: cmd_req(ns(action="new", title="领奖条目", src=str(src), module="广告领奖", set=None)))
+        rid = Ws(root).req_dirs()[-1].name.split("-")[0]
+        assert "拆成 4 条" in txt and "N04" in txt, txt  # 图没读到，导入时就说
+        r, txt = quiet(lambda: cmd_gen(ns(what="testpoints", req=rid, model="漏条目", force=False, no_clarify=True, review=True)))
+        d = Ws(root).req_dir(rid)
+        assert r == 0 and "没着落" not in txt and txt.count("检查发现") == 2, txt  # 第一次没写对照、第二次漏了 N03，都发回去改
+        prompt = read(sorted((root / ".qa" / "gen").glob(f"*-testpoints-{rid}"))[-1] / "提示词.md")
+        assert "- N03［玩法］领完按钮置灰" in prompt and "不要猜图里画了什么" in prompt
+        rv = d / "审核.md"
+        full = read(rv).replace("审核耗时（分钟）：", "审核耗时（分钟）：2")
+        full = re.sub(r"^(\| TP-0[12] \| [^|]+ \|)  \|  \|  \|$", r"\1 采纳 |  |  |", full, flags=re.M)
+        full = re.sub(r"^(\| TP-03 \| [^|]+ \|)  \|  \|  \|$", r"\1 否决 | 太笼统 |  |", full, flags=re.M)
+        write(rv, full)
+        r, txt = quiet(lambda: cmd_accept(ns(req=rid)))
+        assert r == 1 and "N03" in txt and "N04" in txt and not (d / "最终测试点.md").exists(), txt  # 唯一的测试点被否决、图没人看
+        assert any("没着落" in x for x in daily(Ws(root)))
+        full = re.sub(r"^(\| N04 \|.*\|)  \|  \|$", r"\1  | 只是示意图 |", full, flags=re.M)
+        write(rv, full.replace("## 审核时补充的测试点\n- ", "## 审核时补充的测试点\n- 领满 3 次后按钮置灰、点了没反应（N03）"))
+        r, txt = quiet(lambda: cmd_accept(ns(req=rid)))
+        assert r == 0 and Ws(root).req_meta(rid)["coverage"] == {"items": 4, "skipped": 1}, txt
+        # 需求变更：只查新加、改过、删掉的条目
+        write(src, "# 需求：领奖\n\n## 玩法\n- 每天领 5 次\n- 过 0 点重置\n\n![流程图](a.png)\n")
+        assert quiet(lambda: cmd_req(ns(action="refresh", title=rid, src=None, module=None, set=None)))[0] == 0
+        cdir = root / pending_change(Ws(root), rid)["dir"]
+        _, txt = quiet(lambda: cmd_prompt(ns(name="req-change", req=rid, force=False, target=None)))
+        assert "- N01［玩法］每天领 5 次" in txt and "- D01［玩法］（原文删掉了）每天领 3 次" in txt and "过 0 点重置" not in txt.split("## 需求条目（")[1], txt
+        chg = ("| 编号 | 变更（新增/修改/作废/回归） | 原编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证 |\n|---|---|---|---|---|---|---|---|\n"
+               "| 1 | 修改 | T01 | 第 6 次领被拒 | 高 | 边界 | 需求 | 接口 |\n" + "\n## 需求条目对照\n\n| 条目 | 测试点 | 不测的原因 |\n|---|---|---|\n| N01、D01 | 1 |  |\n")
+        write(cdir / "测试点变更.md", chg)
+        _, txt = quiet(lambda: cmd_review(ns(req=rid, force=False)))
+        assert "D02" in txt, txt  # 删掉“领完按钮置灰”没处理：提醒
+        write(cdir / "测试点变更.md", chg.replace("\n\n## 需求", "\n| 2 | 作废 | T03 | 按钮不置灰了 | 低 | 正常 | 需求 | — |\n\n## 需求") + "| D02 | 2 |  |\n")
+        _, txt = quiet(lambda: cmd_review(ns(req=rid, force=True)))
+        assert "没有着落" not in txt, txt
+        rv = cdir / "审核.md"
+        write(rv, re.sub(r"^(\| \d+ \| [^|]+ \|)  \|  \|  \|$", r"\1 采纳 |  |  |", read(rv).replace("审核耗时（分钟）：", "审核耗时（分钟）：1"), flags=re.M))
+        r, txt = quiet(lambda: cmd_accept(ns(req=rid)))
+        final = read(d / "最终测试点.md")
+        assert r == 0 and "第 6 次领被拒" in final and "领满 3 次后" not in final, txt
+        # 关掉以后不查、提示词里也没有
+        cfg = json.loads(read(root / CONFIG))
+        cfg["coverage"] = False
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        _, txt = quiet(lambda: cmd_prompt(ns(name="testpoints", req=rid, force=True, target=None, no_clarify=True)))
+        cfg.pop("coverage")
+        write(root / CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2))
+        return "- N01［" not in txt and "{{items}}" not in txt
+    step("需求条目：每条都要有测试点或不测的原因——AI 漏了发回去补，测试点被否决、图没读到的定稿前要人处理；需求变更只查变动的条目", coverage_flow)
+
     def blackbox_flow():
         bb = tmp / "无代码权限"
         assert cmd_init(argparse.Namespace(dir=str(bb), name="黑盒项目", example=False, access="blackbox", force=False, no_register=True)) == 0

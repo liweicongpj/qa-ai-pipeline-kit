@@ -9,7 +9,7 @@ import qa_index
 from .common import QaError, REJECT_REASONS, SEVERITIES, VERDICTS, fields, md_tables, next_id, now_iso, out, pct, qa_cmd, read, read_table, render, safe_name, section, sha256, stamp, write
 from .workspace import git_commit, run_hook, ws_from_args
 from .corpus import drop_req_from_index, open_index, req_excluded
-from . import clarify
+from . import clarify, coverage
 from .wiki import CATALOG, coupling_gaps, mark_feedback, mark_merged, normalize_modules, print_module_suggestions
 
 from typing import TYPE_CHECKING
@@ -112,6 +112,8 @@ def refresh_req(ws: Ws, rid: str, src_arg: str | None) -> int:
     ws.save()
     git_commit(ws, f"需求 {d.name}：原文有改动（{st}）")
     out(f"已更新 {d / '需求.md'}，新旧对比在 {cdir / '需求改动.md'}。")
+    if coverage.enabled(ws):
+        out(unread_note(ws, rid))
     pre = (f"先重新澄清：{qa_cmd()} gen clarify {rid}（答过的问题保留，只问改出来的新问题），人答完阻塞问题后，"
            if clarify.enabled(ws) and clarify.path_of(ws, rid).exists() else "")
     if finalized:
@@ -119,6 +121,40 @@ def refresh_req(ws: Ws, rid: str, src_arg: str | None) -> int:
     else:
         out(f"测试点还没定稿：{pre}重新生成 {qa_cmd()} gen testpoints {rid} --force（审核表也 review --force 重建）。")
     return 0
+
+
+def coverage_ok(ws: Ws, rid: str, rv: Path, rows: list[dict], meta: dict, voided: set[str] | None = None) -> bool:
+    """定稿前的关口：每条需求条目都要有采纳的测试点，或者写明不测的原因。voided：需求变更里作废的测试点（None = 不是变更）。"""
+    if not coverage.enabled(ws):
+        return True
+    text = read(rv)
+    gaps = coverage.review_gaps(text, rows, meta["added"], change=voided is not None, voided=voided)
+    if gaps:
+        out("还不能定稿：" + coverage.gap_line(gaps))
+        return False
+    if gaps is None:
+        out(f"  ⚠️ 审核表里没有“{coverage.TITLE}”，这次没查需求有没有漏测（测试点是以前生成的，或者 AI 没写对照表）。")
+        return True
+    for t in coverage.thin_items(text, rows):
+        out(f"  ⚠️ 需求条目 {t}。剩下的真能测到这一条吗？测不到就在审核表里补一条，再定稿一次。")
+    n = len(coverage.map_rows(text) or [])
+    skipped = sum(1 for r in coverage.map_rows(text) or [] if r["why"])
+    meta_req = ws.req_meta(rid)
+    if voided is None:
+        meta_req["coverage"] = {"items": n, "skipped": skipped}
+    out(f"需求条目 {n} 条都有着落" + (f"（其中 {skipped} 条写了不测的原因）。" if skipped else "。"))
+    return True
+
+
+def unread_note(ws: Ws, rid: str) -> str:
+    """需求拆出了多少条、有哪些图没读到：导入后马上告诉人，别等到审核才发现。"""
+    items = coverage.req_items(ws, rid)
+    pics = coverage.unread(items)
+    if not items:
+        return ""
+    return (f"  需求拆成 {len(items)} 条，出测试点时逐条查有没有漏（看清单：{qa_cmd()} req items {rid}）" +
+            ("".join(f"\n  ⚠️ {x['no']} {x['text']}" for x in pics[:10]) + ("\n  ……" if len(pics) > 10 else "") +
+             "\n  图里有规则的，把规则写成文字替换 需求.md 里那一行，再出测试点；只是示意图的不用管，审核时写“不测的原因”就行。" if pics else ""))
 
 
 def accept_change(ws: Ws, d: Path, rid: str, ch: dict) -> int:
@@ -132,6 +168,10 @@ def accept_change(ws: Ws, d: Path, rid: str, ch: dict) -> int:
             out("  · " + p)
         return 1
     pts = {p["no"]: p for p in parse_points(cdir / "测试点变更.md")}
+    voided = {pts[r["no"]]["orig"].strip() for r in rows
+              if r["verdict"] != "否决" and r["no"] in pts and "作废" in pts[r["no"]].get("change", "")}
+    if not coverage_ok(ws, rid, cdir / "审核.md", rows, meta, voided):
+        return 1
     _, final = read_table(d / "最终测试点.md")
     pos = lambda t: next((i for i, r in enumerate(final) if r.get("编号") == t), None)
     nxt = max([int(n) for r in final if (n := re.sub(r"\D", "", r.get("编号", "")))] or [0]) + 1
@@ -180,7 +220,7 @@ def req_text_from(src: Path, title: str) -> str:
     if not src.is_file():
         raise QaError(f"找不到需求文件 {src}")
     try:
-        body = qa_index.doc_text(src)
+        body = qa_index.doc_text(src, marks=True)
     except qa_index.IndexError_ as e:
         raise QaError(str(e)) from e
     if src.suffix.lower() not in (".md", ".txt"):
@@ -200,6 +240,24 @@ def new_req(ws: Ws, title: str, src: Path | None, modules: list[str], quiet: boo
         out(f"已建需求 {rid}：{d / '需求.md'}" + ("（照模板写好需求再生成测试点）" if not src else "") +
             (f"，模块：{'、'.join(modules)}" if modules else ""))
     return d
+
+
+def show_items(ws: Ws, d: Path) -> int:
+    """列出需求条目，和现在的测试点（或审核表）覆盖到哪了。"""
+    rid = d.name.split("-")[0]
+    items = coverage.req_items(ws, rid)
+    src = next((f for f in (d / "审核.md", d / "测试点.md") if f.exists() and coverage.map_rows(read(f)) is not None), None)
+    got = {}
+    if src:
+        pts = [p["no"] for p in parse_points(d / "测试点.md")] if (d / "测试点.md").exists() else []
+        got, _, _ = coverage.cover(items, coverage.map_rows(read(src)) or [], pts)
+    for x in items:
+        g = got.get(x["no"])
+        tail = "" if g is None else f"  → {'、'.join(g['points'])}" if g["points"] else f"  → 不测：{g['why']}" if g["why"] else "  → ⚠️ 没着落"
+        place = (x["where"] or "正文") + (f"，第 {x['line']} 行" if x["line"] else "")
+        out(f"  {x['no']}  [{place}] {x['text'][:100]}{tail}")
+    out(f"需求 {rid} 共 {len(items)} 条" + (f"，对照取自 {src.name}" if src else "，还没有对照表（出测试点时由 AI 写）"))
+    return 0
 
 
 def cmd_req(args) -> int:
@@ -223,6 +281,8 @@ def cmd_req(args) -> int:
             out(f"  模块名已按模块清单统一：{'、'.join(renamed)}")
         if unknown:
             out(f"  ⚠️ 模块清单里没有：{'、'.join(unknown)}。是哪个模块的别名？补进 wiki/{CATALOG} 的“别名”列，或用 {qa_cmd()} req modules {rid} --set 改成清单里的名字")
+        if args.src and coverage.enabled(ws):
+            out(unread_note(ws, rid))
         if hints or not raw:
             print_module_suggestions(ws, rid)
         ws.save()
@@ -230,6 +290,11 @@ def cmd_req(args) -> int:
         out(f"下一步：{qa_cmd()} gen {first} {rid}（直接调模型接口），或 {qa_cmd()} prompt {first} {rid}（让工作区里的 AI 做）"
             + ("。先列待确认问题、人答完再出测试点" if first == "clarify" else ""))
         return 0
+    if args.action == "items":
+        if not args.title:
+            out(f"要写需求编号：{qa_cmd()} req items R002")
+            return 1
+        return show_items(ws, ws.req_dir(args.title))
     if args.action in ("practice", "drop", "restore"):
         if not args.title:
             out(f"要写需求编号：{qa_cmd()} req {args.action} R003")
@@ -308,7 +373,7 @@ def parse_points(path: Path) -> list[dict]:
     for table in md_tables(read(path)):
         head = table[0]
         col = next((i for i, h in enumerate(head) if "测试点" in h), None)
-        if col is None:
+        if col is None or any("条目" in h for h in head):  # 需求条目对照表不是测试点表
             continue
         idx = {h: i for i, h in enumerate(head)}
         get = lambda r, key: next((r[i] for h, i in idx.items() if key in h and i < len(r)), "")
@@ -384,6 +449,22 @@ def generated_by(src: Path) -> str:
     return name.strip()
 
 
+def coverage_state(ws: Ws, rid: str, src: Path) -> tuple[list[dict], list[str]]:
+    """这份测试点（或测试点变更）要对照的需求条目，和对照表里能写的测试点编号。"""
+    nos = [p["no"] for p in parse_points(src)]
+    if src.name != "测试点变更.md":
+        return coverage.req_items(ws, rid), nos
+    final = src.parent.parent / "最终测试点.md"
+    return coverage.change_items(ws, rid, src.parent), nos + ([p["no"] for p in parse_points(final)] if final.exists() else [])
+
+
+def coverage_problems(ws: Ws, rid: str, src: Path) -> list[str]:
+    if not coverage.enabled(ws):
+        return []
+    items, nos = coverage_state(ws, rid, src)
+    return coverage.problems(read(src), items, nos)
+
+
 def make_review(ws: Ws, src: Path, dst: Path, title: str, blind: bool = False) -> int:
     pts = parse_points(src)
     label = lambda p: (f"【{p['change']}{' ' + p['orig'] if p['orig'] else ''}】" if p.get("change") else "") + p["point"]  # 需求变更时标出是新增、修改、作废还是回归
@@ -392,6 +473,13 @@ def make_review(ws: Ws, src: Path, dst: Path, title: str, blind: bool = False) -
     model = "" if blind else generated_by(src)  # 模型对比要盲审，不预填
     if model:
         text = re.sub(r"^(模型名称[：:])[ \t]*$", lambda m: m.group(1) + model, text, count=1, flags=re.M)
+    if coverage.enabled(ws):
+        items, nos = coverage_state(ws, title.split("-")[0], src)
+        sec = coverage.review_section(items, read(src), nos)
+        if sec:  # 放在“审核时补充的测试点”前面；工作区自己改过的模板没有这一节就放最后
+            tail = re.search(r"^## 审核时补充的测试点", text, re.M)
+            at = tail.start() if tail else len(text)
+            text = text[:at].rstrip("\n") + "\n\n" + sec + "\n\n" + text[at:]
     write(dst, text)
     return len(pts)
 
@@ -412,6 +500,8 @@ def cmd_review(args) -> int:
         n = make_review(ws, cdir / "测试点变更.md", cdir / "审核.md", f"{d.name}（需求变更 {cdir.name.replace('变更_', '')}）")
         ch["status"] = "待审核"
         ws.save()
+        for p in coverage_problems(ws, rid, cdir / "测试点变更.md"):
+            out(f"  ⚠️ {p}")
         out(f"变更审核表已生成：{cdir / '审核.md'}（{n} 条，只有变动和回归项）。请人逐条填结论；填完运行 {qa_cmd()} accept {rid}")
         run_hook(ws, "after_review_ready", {"QA_REQ": rid, "QA_REVIEW": str(cdir / "审核.md")})
         return 0
@@ -423,11 +513,20 @@ def cmd_review(args) -> int:
     if dst.exists() and not args.force:
         out(f"审核表已经有了：{dst}。直接填；要按新的测试点重新生成就加 --force（会清掉已填的内容）。")
         return 1
+    was = ws.req_meta(rid).get("items_sha")
+    if coverage.enabled(ws) and was and was != coverage.req_sha(ws, rid) and coverage.map_rows(read(src)) is not None:
+        out(f"需求 {rid} 的原文在出测试点以后改过了，需求条目的编号对不上：先重新出测试点（{qa_cmd()} gen testpoints {rid} --force，或 prompt testpoints {rid} --force）。")
+        return 1
     n = make_review(ws, src, dst, d.name)
     out(f"审核表已生成：{dst}（{n} 条）。请人逐条填结论；填完运行 {qa_cmd()} accept {args.req.upper()}")
     run_hook(ws, "after_review_ready", {"QA_REQ": rid, "QA_REVIEW": str(dst)})  # 可以挂通知脚本：告诉审核人有表要审
     for g in coupling_gaps(ws, d.name.split("-")[0], parse_points(src)):
         out(f"  ⚠️ 耦合提醒：{g}。审核时可以在“审核时补充的测试点”里补上。")
+    probs = coverage_problems(ws, rid, src)
+    for p in probs:
+        out(f"  ⚠️ {p}")
+    if probs:
+        out(f"  AI 在场的话先让它改 测试点.md，再 {qa_cmd()} review {rid} --force；人也可以直接在审核表里处理。")
     return 0
 
 
@@ -451,6 +550,8 @@ def cmd_accept(args) -> int:
         out("审核表还没填完：")
         for p in probs:
             out("  · " + p)
+        return 1
+    if not coverage_ok(ws, rid, rv, rows, meta):
         return 1
     orig = {p["no"]: p for p in parse_points(d / "测试点.md")} if (d / "测试点.md").exists() else {}
     final = []
@@ -499,7 +600,11 @@ def req_rows(ws: Ws) -> list[dict]:
         if (d / "最终测试点.md").exists():
             stage = "已定稿"
         elif (d / "审核.md").exists():
-            probs = review_problems(*parse_review(d / "审核.md"))
+            rv_rows, rv_meta = parse_review(d / "审核.md")
+            probs = review_problems(rv_rows, rv_meta)
+            if not probs and coverage.enabled(ws):
+                gaps = coverage.review_gaps(read(d / "审核.md"), rv_rows, rv_meta["added"])
+                probs = [f"{len(gaps)} 条需求条目没着落：{'、'.join(gaps[:5])}"] if gaps else []
             stage = f"审核中（{probs[0]}）" if probs else f"审核填完了，待定稿：{qa_cmd()} accept {rid}"
         elif (d / "测试点.md").exists():
             stage = f"待审核：{qa_cmd()} review {rid}"

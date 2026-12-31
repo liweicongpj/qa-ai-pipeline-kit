@@ -13,7 +13,7 @@ from .corpus import corpus_changes, index_pending
 from .wiki import coupling_text, module_catalog, normalize_modules
 from .reqs import defect_info, parse_review, pending_change
 from .corpus import req_excluded
-from . import clarify
+from . import clarify, coverage
 
 from typing import TYPE_CHECKING
 
@@ -163,6 +163,7 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
             raise StepSkip(f"{v['req_dir']}/测试点.md 已经有了。要重新生成就加 --force（之后审核表也要 --force 重建）。")
         if name == "testpoints":
             v["clarified"] = clarify.conclusions(ws, v["req"])
+            v["items"] = coverage.items_block(coverage.req_items(ws, v["req"])) if coverage.enabled(ws) else ""
             if getattr(args, "no_clarify", False):
                 ws.req_meta(v["req"])["no_clarify"] = True
             else:
@@ -185,6 +186,7 @@ def prompt_values(ws: Ws, name: str, args) -> dict:
             if not ch:
                 raise StepSkip(f"需求 {rid} 没有待处理的变更。原文件改了先运行 {qa_cmd()} req refresh {rid}")
             v["change_dir"] = ch["dir"]
+            v["items"] = coverage.items_block(coverage.change_items(ws, rid, ws.root / ch["dir"]), change=True) if coverage.enabled(ws) else ""
             # 做过澄清的需求，原文改了要先重新澄清（答过的保留），阻塞问题答完再出测试点变更
             if clarify.path_of(ws, rid).exists() and not getattr(args, "no_clarify", False):
                 why = clarify.gate(ws, rid, qa_cmd())
@@ -306,6 +308,12 @@ def cmd_prompt(args) -> int:
         return e.code
     out("【以下是这一步的任务说明：在工作区里工作的 AI 照着做；也可以整段复制给别的 AI 工具】")
     out("-" * 60)
-    out(render(ws.prompt_text(f"{args.name}.md"), v).strip())
+    tpl = ws.prompt_text(f"{args.name}.md")
+    if "items" in v:
+        tpl = coverage.with_items(tpl)
+    if args.name == "testpoints":  # 记下条目是照哪一版原文编的号：出完测试点原文又改了，编号就对不上
+        ws.req_meta(v["req"])["items_sha"] = coverage.req_sha(ws, v["req"])
+        ws.save()
+    out(render(tpl, v).strip())
     out("-" * 60)
     return 0

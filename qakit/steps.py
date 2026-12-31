@@ -29,12 +29,12 @@ from .common import PART, QaError, bigrams, fit_parts, md_cells, md_sep, now_iso
 from .workspace import Ws, run_hook, ws_from_args
 from .corpus import LINK_PAGE, all_links, in_req_dir, index_path, link_page_rows, open_index, retrieved_context
 from .wiki import OBSOLETE, coupling_gaps, coupling_text, module_catalog, obsolete_bad_rows, wiki_check
-from .reqs import make_review, parse_points, pending_change
+from .reqs import coverage_problems, make_review, parse_points, pending_change
 from .prompts import PROMPTS, StepSkip, prompt_values
 from .gen import build_req_prompt, build_triage_prompt, log_call, usage_line, wiki_context
 from .ingest import redact_text
 from .autotest import FIXABLE
-from . import clarify
+from . import clarify, coverage
 
 GEN_DEFAULTS = {"retries": 2, "retry_wait": 5, "repair_rounds": 2, "max_tool_turns": 10, "tool_chars": 12000, "step_timeout": 1800}
 WIKI_ALLOW, WIKI_DENY = ["wiki/*.md"], ["wiki/log.md"]
@@ -971,6 +971,7 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
         if not parse_points(written[0]):
             probs.append("没解析出测试点表格：表头要照模板（编号 | 测试点 | 风险等级 | 类型 | 依据 | 怎么验证），每行一条")
         probs += bad_wiki_refs(ws, read(written[0]))
+        probs += coverage_problems(ws, v["req"], written[0])
     elif step == "clarify":
         probs += clarify.problems(read(written[0]))
     elif step in ("wiki-build", "wiki-update", "wiki-merge", "feedback"):
@@ -998,6 +999,8 @@ def check_step(ws: Ws, step: str, v: dict, written: list[Path], before: dict) ->
                 probs.append(f"第 {r['no']} 条的“变更”只能是 新增 / 修改 / 作废 / 回归，现在是“{r['change']}”")
             elif r["change"] in ("修改", "作废") and not r["orig"]:
                 probs.append(f"第 {r['no']} 条是{r['change']}，要写原编号（如 T03）")
+        if rows:
+            probs += coverage_problems(ws, v["req"], written[0])
     elif step == "cfg-check":
         final = ws.root / v["req_dir"] / "最终测试点.md"
         n = len(parse_points(final))
@@ -1129,7 +1132,8 @@ def build_prompt(ws: Ws, step: str, v: dict, tools_ok: bool, limit: int = 0) -> 
             if sum(len(p) for p in parts) < raw:
                 out(f"  资料 {raw} 字，这个模型装不下（max_input_chars {limit}），排在后面的资料舍掉或压短到 {sum(len(p) for p in parts)} 字（提示词里注明了舍掉什么）。")
         vals["context"] = "\n\n".join(parts)
-        user = render(ws.prompt_text(f"api/{step}.md"), vals).strip() + rules
+        tpl = ws.prompt_text(f"api/{step}.md")
+        user = render(coverage.with_items(tpl) if "items" in vals else tpl, vals).strip() + rules
     if v.get("more"):
         user += f"\n\n## 接着写\n\n上一轮说还没写：{v['more']}。这次接着写这些（已经写好的文件不要再输出）；还写不完的，照样在说明里写“还没写：…”。"
     system += f"\n\n（任务代号：{step}）"
@@ -1187,6 +1191,7 @@ def write_single(ws: Ws, step: str, v: dict, label: str, r: qa_models.Result) ->
         note = "" if not meta.get("no_clarify") else "\n> 注意：这个需求没做需求澄清（--no-clarify），需求里没写清的地方以“需要和策划确认的问题”为准。\n"
         write(p, f"<!-- 生成：{label}（{r.model_id}），{now_iso()}，{usage_line(r)} -->\n" + note + "\n" + body)
         meta["model"] = label
+        meta["items_sha"] = coverage.req_sha(ws, v["req"])
         ws.save()
     elif step == "clarify":
         p = clarify.path_of(ws, v["req"])
@@ -1344,6 +1349,9 @@ def normalize_point_ids(body: str) -> tuple[str, int]:
                 cells[i + 1] = f" {mapping[cells[i + 1].strip()]} "
                 rest = "|".join(cells[i + 2:])
                 line = "|".join(cells[:i + 2]) + "|" + (pat.sub(lambda m: mapping[m.group(1)], rest) if lettered else rest)
+            elif line.strip().startswith("|") and len(cells) > 3 and re.match(r"\s*\**[NQ]\d+", cells[1]):  # 需求条目对照表的“测试点”格
+                cells[2] = pat.sub(lambda m: mapping[m.group(1)], cells[2])
+                line = "|".join(cells)
             elif lettered and not line.strip().startswith("|"):
                 line = pat.sub(lambda m: mapping[m.group(1)], line)
             lines.append(line)

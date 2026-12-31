@@ -95,7 +95,7 @@ def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0,
     limit：这个模型提示词最多多少字（模型清单的 max_input_chars）。超过时按优先级舍：
     检索结果整段舍、不相关的知识页整页舍（列目录）；需求原文、必放的知识页、耦合表、输出要求不动——
     这些本身就装不下时停下来报错（换上下文更大的模型，或把需求拆小、少标几个模块），不悄悄截断。"""
-    from . import clarify  # noqa: E402
+    from . import clarify, coverage  # noqa: E402
     from .corpus import table_names, tables_in_text  # noqa: E402
     meta = ws.req_meta(ws.req_dir(rid).name.split("-")[0])
     rid = ws.req_dir(rid).name.split("-")[0]
@@ -120,6 +120,9 @@ def build_req_prompt(ws: Ws, rid: str, step: str = "testpoints", limit: int = 0,
               "clarified": clarify.conclusions(ws, rid), "answered": clarify.answered_text(ws, rid),
               "clarify_file": f"{v['req_dir']}/{clarify.FILE}"})
     tpl = ws.prompt_text(f"api/{step}.md")
+    if step == "testpoints":
+        v["items"] = coverage.items_block(coverage.req_items(ws, rid)) if coverage.enabled(ws) else ""
+        tpl = coverage.with_items(tpl)
     system = render(ws.prompt_text("api/system.md"), v).strip()
     wiki_budget, ret_budget = int(ws.cfg.get("context_chars") or 80000), 40000
     if limit:
@@ -265,6 +268,7 @@ def cmd_bench(args) -> int:
         if rv.exists():
             write(d / "审核.md", read(rv).replace(f"{d.name} · {args.label}", d.name))
         ws.req_meta(rid)["model"] = e["model"]
+        ws.req_meta(rid).pop("items_sha", None)
         ws.save()
         out(f"已采用 {args.label}（{e['model']}）作为 {rid} 的测试点" + ("，审核表一起带过来了" if rv.exists() else "") +
             f"。审核填完后运行 {qa_cmd()} accept {rid}")

@@ -427,6 +427,10 @@ def _mock(m: dict, system: str, user: str, cwd, tools=None, run_tool=None, max_t
         for i in range(n):
             rows.append(f"| {i + 1} | {samples[(seed + i) % len(samples)]}（假模型{m.get('seed', '')}） | 高 | 异常 | wiki/risks/风险清单.md | 对账 |")
         text = "\n".join(rows) + "\n\n## 需要和策划确认的问题\n- （假模型不会提问题）\n"
+        items = re.findall(r"^- ([NQD]\d+)［", user, re.M)
+        if items:  # 需求条目对照：轮流写上前面的测试点，最后一条写原因
+            text += "\n## 需求条目对照\n\n| 条目 | 测试点 | 不测的原因 |\n|---|---|---|\n" + "".join(
+                f"| {x} | {i % n + 1} |  |\n" if i < len(items) - 1 or i == 0 else f"| {x} |  | （假模型）不用测 |\n" for i, x in enumerate(items))
     else:
         text = "（假模型的回答）\n"
     return Result(ok=True, text=text, input_tokens=len(system + user) // 2, output_tokens=len(text) // 2,
